@@ -160,7 +160,7 @@ export class Renderer {
   // them off its GPU thread and the page (and the loader) keeps animating.
   // The passes hold promises until this swaps in the compiled pipelines.
   async init() {
-    const parts = Object.values(this).filter((part) => part && typeof part === 'object');
+    const parts = [...Object.values(this), this.props.cards].filter((part) => part && typeof part === 'object');
     await Promise.all([
       this.noise.ready,
       this.ground.ready,
@@ -278,7 +278,7 @@ export class Renderer {
     if (this.isEnabled('bake')) this.encodeBake(encoder);
     this.skyLight.encode(encoder, environment);
     if (this.isEnabled('caustics')) this.caustics.encode(encoder);
-    this.props.bakeCards(encoder, this.frameGroup);
+    this.props.cards.encode(encoder, this.frameGroup);
     if (this.isEnabled('flock')) this.flock.encode(encoder, this.frameGroup, time);
     if (this.isEnabled('scatter')) this.props.scatter(encoder, this.frameGroup, this.frame);
     this.terrain.cull(encoder, this.frameGroup);

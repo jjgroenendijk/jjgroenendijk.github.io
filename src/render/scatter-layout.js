@@ -1,27 +1,38 @@
-// CPU-side layout of the prop scatter: merged meshes, draw slots and their LOD cross-fades, the scatter shader's
+// CPU-side layout of the prop scatter: draw slots and their LOD cross-fades, the scatter shader's
 // per-layer uniforms and the impostor card framing. Pure data packing; props-pass.js turns it into GPU buffers.
 import { CARDS, CARD_GRID, CARD_VIEWS, LAYERS, TYPE } from '../scene/catalog.js';
 
 // Bytes per uniform block of the dynamically offset scatter and card-bake buffers.
 const PARAM_STRIDE = 256,
   // Struct SP of the scatter shader: its size and the u32/f32 offset of each field.
-  PARAM_BYTES = 128,
+  PARAM_BYTES = 176,
   SP = {
     band: 28,
     base: 20,
     bound: 8,
     cap: 24,
+    cast: 32,
     cell: 0,
+    extent: 40,
     kind: 4,
     lods: 12,
+    shadowBase: 36,
     slot: 16,
   },
+  // The slot fields each layer passes on for its (at most four) LODs.
+  SLOT_FIELDS = [
+    ['index', SP.slot],
+    ['base', SP.base],
+    ['cap', SP.cap],
+    ['cast', SP.cast],
+    ['shadowBase', SP.shadowBase],
+  ],
   // Struct SlotInfo: four u32 (mesh and instance placement), then the fade vec4f.
   SLOT_BYTES = 32,
   SLOT_FADE_OFFSET = 16,
   U32_BYTES = 4,
   VEC4 = 4,
-  // Mesh vertices: position, normal (f32x3 each) and colour (f32x4).
+  // Floats per vertex of a mesh as built (position, normal, colour).
   VERTEX_FLOATS = 10,
   // LOD cross-fade overlap, as a fraction of the switch distance.
   FADE_BAND = 0.08,
@@ -34,11 +45,15 @@ const PARAM_STRIDE = 256,
   // Scatter workgroups are 8x8; counted layers index instances as x + y * COUNTED_ROW.
   WORKGROUP = 8,
   COUNTED_ROW = 64,
+  // How far wind and currents move a plant out of its mesh bounds, as a fraction of its size: trees, small plants.
+  SWAY = { small: 0.16, tree: 0.07 },
+  // Shadow cascades with their own culled instance lists.
+  CASCADES = 3,
   // Impostor framing: the bounding sphere grows by this margin.
   CARD_MARGIN = 1.03,
   // Casters drawn into the far shadow cascades.
   BIG = new Set(
-    'palm0 palm1 treeA0 treeA1 treeB0 treeB1 emergent0 emergent1 understory0 rock banana bush galleon wreck rowboat'.split(
+    'palm0 palm1 treeA0 treeA1 treeB0 treeB1 emergent0 emergent1 understory1 rock banana bush galleon wreck rowboat'.split(
       ' ',
     ),
   ),
@@ -46,28 +61,6 @@ const PARAM_STRIDE = 256,
   qualityScale = (layer, value) => {
     if (layer.count) return 1;
     return value;
-  },
-  layoutMeshes = (meshes) => {
-    const ranges = {};
-    let indexTotal = 0,
-      vertexTotal = 0;
-    for (const [name, mesh] of Object.entries(meshes)) {
-      ranges[name] = { baseVertex: vertexTotal, bound: mesh.bound, firstIndex: indexTotal, indexCount: mesh.i.length };
-      vertexTotal += mesh.v.length / VERTEX_FLOATS;
-      indexTotal += mesh.i.length;
-    }
-    return { indexTotal, ranges, vertexTotal };
-  },
-  // All meshes in one vertex and one index buffer, with each mesh's range.
-  mergeMeshes = (meshes) => {
-    const { indexTotal, ranges, vertexTotal } = layoutMeshes(meshes),
-      v = new Float32Array(vertexTotal * VERTEX_FLOATS),
-      indices = new Uint32Array(indexTotal);
-    for (const [name, mesh] of Object.entries(meshes)) {
-      v.set(mesh.v, ranges[name].baseVertex * VERTEX_FLOATS);
-      indices.set(mesh.i, ranges[name].firstIndex);
-    }
-    return { i: indices, ranges, v };
   },
   scaledLayer = (layer, slots, quality) => {
     const scale = qualityScale(layer, quality.distance);
@@ -83,28 +76,48 @@ const PARAM_STRIDE = 256,
       variants: layer.variants || 1,
     };
   },
+  // The near cascade gets every nearby caster in full detail; the far cascades only the big ones, with their second
+  // mesh where there is one (see emitCaster). Distant layers lie beyond the last cascade and never cast.
+  isCaster = (slot, cascade) => {
+    if (!slot.shadow) return false;
+    if (cascade === 0) return slot.lod === 0;
+    return BIG.has(slot.mesh) && slot.lod === slot.farShadowLod;
+  },
+  // The cascades a slot casts into, as a bit mask.
+  castMask = (slot) => {
+    let mask = 0;
+    for (let cascade = 0; cascade < CASCADES; cascade += 1) mask += Number(isCaster(slot, cascade)) * 2 ** cascade;
+    return mask;
+  },
   // Draw slots: one per (layer, lod), each with a fixed instance capacity starting at `base`.
   buildLayers = (ranges, quality) => {
     const layers = [],
       slots = [];
     for (const layer of LAYERS) {
-      const own = layer.meshes.map((mesh, k) => ({
-        cap: Math.ceil(layer.caps[k] * qualityScale(layer, quality.density)),
-        lod: (layer.lodBase || 0) + k,
-        mesh,
-        range: ranges[mesh],
-        shadow: layer.shadow ?? layer.type !== 'bird',
-      }));
+      const levels = (layer.lods?.length ?? 0) + 1,
+        own = layer.meshes.map((mesh, k) => ({
+          cap: Math.ceil(layer.caps[k] * qualityScale(layer, quality.density)),
+          farShadowLod: Math.min(1, levels - 1),
+          lod: (layer.lodBase || 0) + (k % levels),
+          mesh,
+          range: ranges[mesh],
+          // Only a layer's first variant casts: the gaps let sun patches through to the jungle floor.
+          shadow: layer.type !== 'bird' && k < levels,
+        }));
       slots.push(...own);
       layers.push(scaledLayer(layer, own, quality));
     }
-    let base = 0;
+    let base = 0,
+      shadowBase = 0;
     for (const [index, slot] of slots.entries()) {
       slot.index = index;
       slot.base = base;
+      slot.cast = castMask(slot);
+      slot.shadowBase = shadowBase;
       base += slot.cap;
+      shadowBase += slot.cap * Number(slot.cast > 0);
     }
-    return { instances: base, layers, slots };
+    return { casters: shadowBase, instances: base, layers, slots };
   },
   // Where LOD k of a layer fades in, and where it hands over to the next (falsy: never).
   fadeIn = (layer, k) => {
@@ -141,7 +154,7 @@ const PARAM_STRIDE = 256,
     for (const [k, s] of slots.entries()) {
       const ints = new Uint32Array(data, k * SLOT_BYTES, VEC4),
         floats = new Float32Array(data, k * SLOT_BYTES + SLOT_FADE_OFFSET, VEC4);
-      ints.set([s.range.firstIndex, s.range.baseVertex, s.range.indexCount, s.base]);
+      ints.set([s.range.firstIndex, s.range.baseVertex, s.index, s.base]);
       floats.set(s.fade);
     }
     return new Uint32Array(data);
@@ -154,6 +167,17 @@ const PARAM_STRIDE = 256,
   scatterGroups = (layer, radius) => {
     if (layer.count) return [COUNTED_ROW / WORKGROUP, Math.ceil(layer.count / COUNTED_ROW)];
     return [Math.ceil((2 * radius + 1) / WORKGROUP), Math.ceil((2 * radius + 1) / WORKGROUP)];
+  },
+  // Culling bounds of a layer's plants in mesh units (radius, lowest y, highest y, sway margin), over all LODs but the
+  // impostors, whose quads say nothing about the plant. Animals and landmarks move too freely: no tight bounds.
+  layerExtent = (layer) => {
+    if (layer.count) return [0, 0, 0, 0];
+    const extents = layer.slots.filter((slot) => !slot.mesh.endsWith('Card')).map((slot) => slot.range.extent),
+      radius = Math.max(...extents.map((extent) => extent[0])),
+      low = Math.min(...extents.map((extent) => extent[1])),
+      high = Math.max(...extents.map((extent) => extent[2])),
+      sway = [SWAY.small, SWAY.tree][Number(Boolean(layer.reach))];
+    return [radius, low, high, Math.max(radius, high - low) * sway];
   },
   // Per-layer scatter parameters (struct SP in the scatter shader); also sets each layer's dispatch size.
   packScatterUniforms = (layers) => {
@@ -173,18 +197,12 @@ const PARAM_STRIDE = 256,
         Array.from({ length: VEC4 }, (_, index) => layer.lods[index] ?? FAR),
         SP.lods,
       );
-      u.set(
-        lodSlots.map((sl) => sl.index),
-        SP.slot,
-      );
-      u.set(
-        lodSlots.map((sl) => sl.base),
-        SP.base,
-      );
-      u.set(
-        lodSlots.map((sl) => sl.cap),
-        SP.cap,
-      );
+      for (const [field, offset] of SLOT_FIELDS)
+        u.set(
+          lodSlots.map((slot) => slot[field]),
+          offset,
+        );
+      f.set(layerExtent(layer), SP.extent);
       f[SP.band] = FADE_BAND;
       layer.groups = scatterGroups(layer, radius);
     }
@@ -234,26 +252,20 @@ const PARAM_STRIDE = 256,
         data.set([...right, c.r, ...up, c.cy, ...toViewer, 0], ((sp * CARD_VIEWS + k) * PARAM_STRIDE) / U32_BYTES);
       }
     return data;
-  },
-  // The near cascade gets every nearby caster, the far cascades only the big
-  // ones; distant LODs and impostor cards lie beyond the last cascade and never cast.
-  castsShadow = (slot, cascade) => {
-    if (!slot.shadow) return false;
-    if (cascade === 0) return slot.lod === 0;
-    return BIG.has(slot.mesh) && slot.lod < cascade;
   };
 
 export {
+  CASCADES,
   PARAM_BYTES,
   PARAM_STRIDE,
+  SLOT_BYTES,
   U32_BYTES,
   WORKGROUP,
   buildLayers,
   cardBakeData,
   cardFrame,
   cardVec,
-  castsShadow,
-  mergeMeshes,
+  isCaster,
   packScatterUniforms,
   packSlots,
   setFades,
