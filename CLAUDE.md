@@ -34,13 +34,17 @@ untracked `public/`, `themes/` and `.hugo_build.lock` are leftovers of an old Hu
   camera-path functions with identical integer hashing and erosion. The camera director uses the JS side to stay clear
   of the ground, so a change on one side without the other makes the camera clip into terrain.
 - **The world is periodic over `W` (16 km)** and every noise lattice wraps. New noise must use the wrapped helpers in
-  `noise.js` / `common.js`, or seams and precision loss appear.
+  `noise.js` / `common.js`, or seams and precision loss appear. For looks (per-pixel detail) use the baked `noise4`,
+  `fbmTile` and `vnoise3`; the hashed `gnoise` and `fbm` are for heights and placement.
 - **Props are GPU-driven**: `scene/catalog.js` defines scatter kinds, `TYPE`/`MAT` ids, LODs and impostors; a compute
-  scatter (`shaders/props.js`) culls against the frustum and last frame's Hi-Z, and all props go out in one indirect
-  draw into a visibility buffer (`props-visibility.js`) that a fullscreen pass resolves. LOD switches rely on dithered
-  cross-fades that TAA smooths, so judge LOD changes with TAA on.
+  scatter (`shaders/props.js`) writes one culled instance list for the camera (frustum and last frame's Hi-Z) and one
+  per shadow cascade, and indexed indirect draws fill a visibility buffer (`props-visibility.js`) that a fullscreen pass
+  resolves. The triangle id comes from each triangle's first vertex, so meshes must go through `provoke` in
+  `render/prop-meshes.js`. Culling bounds come from the mesh plus a sway margin (`SWAY` in `scatter-layout.js`): widen
+  it when a plant's animation moves further. LOD switches rely on dithered cross-fades that TAA smooths, so judge LOD
+  changes with TAA on.
 - **Terrain** is a nine-level clipmap (`LEVELS`) baked incrementally into a toroidal texture array; tiles are GPU-culled
-  and drawn with one indirect draw. Ground materials are baked once at start-up.
+  into one indirect draw for the land and one for the sea. Ground materials are baked once at start-up.
 - `renderer.js` owns all passes; its header comment is the authoritative per-frame pass order.
 
 ## Working agreements
