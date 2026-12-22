@@ -42,7 +42,7 @@ fn groundAt(lvl: u32, g: vec2i) -> f32 { return cacheFetch(lvl, g).x; }
   let steep = 1.0 + 0.7 * (1.0 - smoothstep(1.5, 9.0, depth));
   w.disp = vec3f(w.disp.x * shoal, w.disp.y * shoal * steep, w.disp.z * shoal);
   // rolling surf: crests marching towards the beach and breaking
-  let jitter = gnoise(xz * (512.0 / W), 512, 311u) * 3.0;
+  let jitter = noise4(xz * (512.0 / W)).x * 3.0;
   let ph = depth * 1.5 + t * 1.15 + jitter;
   let surf = pow(sat(sin(ph) * 0.5 + 0.5), 5.0) * smoothstep(4.5, 1.4, depth) * smoothstep(0.05, 0.6, depth);
   w.disp.y += surf * 0.4;
@@ -93,7 +93,7 @@ fn unresolvedSlopeVar(dist: f32, near: f32) -> f32 {
 // it. Large drifting patches that break up the uniform far water. 0.4..1.6
 fn windPatch(p: vec2f, t: f32) -> f32 {
   let q = p + vec2f(t * 3.0, t * 1.3) % W;
-  let g = fbm(q, 48, 3, 331u) + 0.5 * fbm(q * vec2f(1.0, 0.35), 96, 2, 337u);
+  let g = fbmTile(q, 64.0, 3) + 0.5 * fbmTile(q * vec2f(1.0, 0.35) + 700.0, 128.0, 2);
   return clamp(1.0 + g * 1.6, 0.4, 1.6);
 }
 
@@ -116,7 +116,7 @@ fn waterScatter() -> vec3f {
   let px = vec2i(in.pos.xy);
   let uv = in.pos.xy * F.res.zw;
   let L = F.lightDir.xyz;
-  let under = F.camPos.y < waveY(F.camPos.xz, t) - 0.02 || F.camFwd.w > 0.5;
+  let under = F.camPos.y < F.groundAmb.w - 0.02 || F.camFwd.w > 0.5;
 
   if (under) {
     // looking up at the surface from below: Snell's window
@@ -177,7 +177,7 @@ fn waterScatter() -> vec3f {
   col += F.lightColor.rgb * glint * ggx(n, V, L, 0.35) * sh * 0.25 * near;
 
   // foam: shoreline bands and crests
-  let fn1 = fbm(pw.xz + vec2f(t * 0.6, t * 0.4) % 512.0, 2048, 3, 301u);
+  let fn1 = fbmTile(pw.xz + vec2f(t * 0.6, t * 0.4) % 512.0, 2048.0, 3);
   let shore = 1.0 - smoothstep(0.0, 0.35, vdepth + fn1 * 0.25);
   let bands = pow(sat(sin(vdepth * 9.0 - t * 1.4 + fn1 * 6.0) * 0.5 + 0.5), 4.0) * (1.0 - smoothstep(0.0, 0.6, vdepth));
   let crest = smoothstep(0.6, 0.95, in.crest + fn1 * 0.3) * (1.0 - smoothstep(50.0, 140.0, dist));
@@ -185,7 +185,7 @@ fn waterScatter() -> vec3f {
   let foam = sat(max(shore * (0.4 + 0.6 * smoothstep(0.0, 0.4, fn1 + 0.25)), bands * 0.45) + crest * 0.35 + surfFoam * 0.85) * smoothstep(0.0, 0.03, thick);
   // lacy foam texture: a network of thin bright strands with holes in between
   let fq = pw.xz * (16384.0 / W) + vec2f(t * 0.25, -t * 0.18) % 16384.0;
-  let lace = smoothstep(0.55, 0.9, 1.0 - abs(gnoise(fq, 16384, 321u)) - 0.5 * abs(gnoise(fq * 2.3 + 7.0, 32768, 323u)));
+  let lace = smoothstep(0.55, 0.9, 1.0 - abs(noise4(fq).z) - 0.5 * abs(noise4(fq * 2.3 + 7.0).w));
   let foamTex = mix(0.3, 1.0, lace);
   let foamLit = (F.lightColor.rgb * max(L.y, 0.0) * sh + F.skyAmb.rgb) * 0.85;
   col = mix(col, foamLit, sat(foam * foamTex) * 0.9);
@@ -221,7 +221,7 @@ fn sceneAt(uv: vec2f) -> vec3f { return textureSampleLevel(sceneTex, smp, uv, 0.
 
 @fragment fn fs(@builtin(position) fp: vec4f) -> @location(0) vec4f {
   let t = F.camPos.w;
-  if (F.camPos.y < waveY(F.camPos.xz, t) - 0.02 || F.camFwd.w > 0.5) { return vec4f(0.0); }
+  if (F.camPos.y < F.groundAmb.w - 0.02 || F.camFwd.w > 0.5) { return vec4f(0.0); }
   let uv = fp.xy / vec2f(textureDimensions(sceneTex)) * 2.0;
   let w = F.invViewProj * vec4f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 1e-4, 1.0);
   let rd = normalize(w.xyz / w.w);

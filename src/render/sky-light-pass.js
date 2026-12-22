@@ -1,7 +1,7 @@
 // Sky lighting bake: a radiance LUT (read by fog, reflections and refraction)
 // and SH9 irradiance (directional ambient), re-baked only when the sky changes.
 import { SKY_LUT, skyBakeWGSL } from '../shaders/lighting.js';
-import { at, bindGroup, bindLayout, entry, flags, shader } from '../core/gpu.js';
+import { at, bindGroup, bindLayout, buffer, entry, flags, shader } from '../core/gpu.js';
 
 // The outputs sit at bindings above those the shared WGSL libraries declare. TOLERANCE is the largest change of a sky
 // input that still reuses the bake. The LUT shader runs 8x8 workgroups.
@@ -10,6 +10,7 @@ const FORMAT = 'rgba16float',
   SH_BINDING = 7,
   SH_COEFFICIENTS = 9,
   TOLERANCE = 0.002,
+  VEC4_BYTES = 16,
   WORKGROUP = 8;
 
 export class SkyLightPass {
@@ -26,9 +27,13 @@ export class SkyLightPass {
   constructor(device, frameBuffer) {
     const usage = flags(GPUTextureUsage.STORAGE_BINDING, GPUTextureUsage.TEXTURE_BINDING);
     this.lut = device.createTexture({ format: FORMAT, label: 'sky-lut', size: SKY_LUT, usage });
-    this.sh = device.createTexture({ format: FORMAT, label: 'sky-sh', size: [SH_COEFFICIENTS, 1], usage });
+    this.sh = buffer(
+      device,
+      SH_COEFFICIENTS * VEC4_BYTES,
+      flags(GPUBufferUsage.STORAGE, GPUBufferUsage.UNIFORM),
+      'sky-sh',
+    );
     this.lutView = this.lut.createView();
-    this.shView = this.sh.createView();
     this.createBake(device, frameBuffer);
   }
 
@@ -36,12 +41,12 @@ export class SkyLightPass {
     const layout = bindLayout(device, 'sky-bake', [
         entry.uniform(),
         at(LUT_BINDING, entry.storageTexture(FORMAT)),
-        at(SH_BINDING, entry.storageTexture(FORMAT)),
+        at(SH_BINDING, entry.storage()),
       ]),
       group = bindGroup(
         device,
         layout,
-        [frameBuffer, at(LUT_BINDING, this.lutView), at(SH_BINDING, this.shView)],
+        [frameBuffer, at(LUT_BINDING, this.lutView), at(SH_BINDING, this.sh)],
         'sky-bake',
       ),
       module = shader(device, skyBakeWGSL, 'sky-bake'),

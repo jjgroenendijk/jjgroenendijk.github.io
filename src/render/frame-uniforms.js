@@ -97,7 +97,6 @@ export class FrameUniforms {
     this.vec4(FRAME_OFS.cloud, [environment.wind[0], environment.wind[1], environment.coverage, f.fade]);
     this.vec4(FRAME_OFS.extra, [f.modes.und, f.modes.aer, f.modes.land, 0]);
     this.vec4(FRAME_OFS.fx, [environment.rainbow, environment.mist, f.vegDist, environment.wetness]);
-    this.vec4(FRAME_OFS.cloudMap, f.cloudMap);
     this.vec4(FRAME_OFS.caustic, f.caustic);
     for (const [index, term] of PATH_TERMS.entries()) this.vec4(FRAME_OFS.path + index * VEC4_FLOATS, term);
     // The first path term's w carries the path offset.

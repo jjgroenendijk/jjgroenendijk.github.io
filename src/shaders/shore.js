@@ -14,7 +14,7 @@ struct Swash { wet: f32, sheet: f32, edge: f32 };
 fn swashAt(p: vec2f, h: f32) -> Swash {
   var o = Swash(0.0, 0.0, 0.0);
   if (h > SWASH_BASE + SWASH_RUN + 0.6) { return o; }
-  let jitter = gnoise(p * (512.0 / W), 512, 311u) * 3.0;
+  let jitter = noise4(p * (512.0 / W)).x * 3.0;
   // run-up follows the crest arriving at the shore, a little later
   let ph = fract((F.camPos.w * SURF_RATE + jitter - 0.9) / TAU) * TAU;
   let run = SWASH_BASE + SWASH_RUN * pow(max(sin(ph), 0.0), 1.5);

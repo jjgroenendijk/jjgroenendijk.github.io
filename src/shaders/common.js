@@ -27,17 +27,23 @@ var<private> ${name}Q: array<f32, ${list.length}> = array<f32, ${list.length}>($
   PATH_VEC4S = 3,
   VEC4_FLOATS = 4,
   AFTER_LEVELS = LEVELS_AT + LEVELS * VEC4_FLOATS,
-  FRAME_TAIL = ['cloud', 'extra', 'fx', 'cloudMap', 'caustic', 'path'],
+  FRAME_TAIL = ['cloud', 'extra', 'fx', 'caustic', 'path'],
   // Float offsets of the clipmap levels and of the members that follow them, in struct order.
   FRAME_OFS = Object.fromEntries([
     ['levels', LEVELS_AT],
     ...FRAME_TAIL.map((name, slot) => [name, AFTER_LEVELS + slot * VEC4_FLOATS]),
   ]),
   FRAME_FLOATS = AFTER_LEVELS + (FRAME_TAIL.length - 1 + PATH_VEC4S) * VEC4_FLOATS,
-  // Cloud shadow map: CLOUD_MAP_N^2 texels covering CLOUD_MAP_SPAN metres of the cloud layer.
-  CLOUD_MAP_N = 256,
-  CLOUD_MAP_SPAN = 8192,
   CLOUD_ALT = 1700,
+  // Baked noise (see noise-textures.js): texels of the map of the whole world, texels and lattice cells of the
+  // repeating noise tile, lattice points of the 3D value noise.
+  WORLD_MAP = 1024,
+  NOISE_TILE = 512,
+  NOISE_TILE_CELLS = 64,
+  NOISE_VOLUME = 64,
+  // Bindings of the noise textures in the frame group, above those that bakes with their own group 0 write to.
+  NOISE_BINDING = 10,
+  NOISE_SAMPLER_BINDING = 13,
   frameStruct = /* wgsl */ `
 struct Frame {
   viewProj: mat4x4f,
@@ -64,16 +70,19 @@ struct Frame {
   cloud: vec4f,       // xy wind offset, z coverage, w unused
   extra: vec4f,       // x underwater mode weight, y aerial weight, z land weight, w unused
   fx: vec4f,          // x rainbow, y morning mist, z vegetation draw distance, w ground wetness after rain
-  cloudMap: vec4f,    // xy cloud shadow map origin (cloud plane), z 1/span, w unused
   caustic: vec4f,     // xy caustic map origin, z 1/span, w map valid
   path: array<vec4f, 3>, // camera path terms: x amplitude, y waves per period, z phase; path[0].w sideways offset
 };
 @group(0) @binding(0) var<uniform> F: Frame;
 // baked lighting shared by every pass (see SkyLightPass and CausticsPass)
 @group(0) @binding(2) var skyLut: texture_2d<f32>;    // sky radiance by direction
-@group(0) @binding(3) var skySH: texture_2d<f32>;     // 9 x 1: sky irradiance, SH9, relative to straight up
+@group(0) @binding(3) var<uniform> skySH: array<vec4f, 9>; // sky irradiance, SH9, relative to straight up
 @group(0) @binding(4) var causticMap: texture_2d<f32>;
 @group(0) @binding(5) var frameSmp: sampler;
+@group(0) @binding(${NOISE_BINDING}) var worldMap: texture_2d<f32>;
+@group(0) @binding(${NOISE_BINDING + 1}) var noiseTile: texture_2d<f32>;
+@group(0) @binding(${NOISE_BINDING + 2}) var noiseVolume: texture_3d<f32>;
+@group(0) @binding(${NOISE_SAMPLER_BINDING}) var noiseSmp: sampler;
 `,
   // Constants, hashing and periodic noise: needs no bindings, so bake shaders
   // that run outside the frame can use it too.
@@ -134,15 +143,6 @@ fn fbm(p: vec2f, per0: i32, oct: i32, seed: u32) -> f32 {
   }
   return s;
 }
-// cheap non periodic 3D value noise (used for local detail only)
-fn vhash3(p: vec3i) -> f32 { return hf((u32(p.x) * 73856093u) ^ (u32(p.y) * 19349663u) ^ (u32(p.z) * 83492791u)); }
-fn vnoise3(p: vec3f) -> f32 {
-  let i = vec3i(floor(p)); let fr = fract(p);
-  let u = fr * fr * (3.0 - 2.0 * fr);
-  let a = mix(mix(vhash3(i), vhash3(i + vec3i(1,0,0)), u.x), mix(vhash3(i + vec3i(0,1,0)), vhash3(i + vec3i(1,1,0)), u.x), u.y);
-  let b = mix(mix(vhash3(i + vec3i(0,0,1)), vhash3(i + vec3i(1,0,1)), u.x), mix(vhash3(i + vec3i(0,1,1)), vhash3(i + vec3i(1,1,1)), u.x), u.y);
-  return mix(a, b, u.z);
-}
 fn ign(px: vec2f, frame: f32) -> f32 {
   let p = px + 5.588238 * (frame % 64.0);
   return fract(52.9829189 * fract(dot(p, vec2f(0.06711056, 0.00583715))));
@@ -158,6 +158,22 @@ const LIGHT_EXT: vec3f = vec3f(0.075, 0.035, 0.03);
 ${knotArray}
 ${waveArray('WV', WAVES)}
 ${waveArray('RP', RIPPLES)}
+
+// ------------------------------------------------------------ baked noise, for looks only
+// gradient noise like gnoise, for lattice periods that are a multiple of ${NOISE_TILE_CELLS}; four patterns
+fn noise4(p: vec2f) -> vec4f { return textureSampleLevel(noiseTile, noiseSmp, p * (1.0 / ${NOISE_TILE_CELLS}.0), 0.0); }
+// up to four octaves of it, the first with per0 cells per world period
+fn fbmTile(p: vec2f, per0: f32, oct: i32) -> f32 {
+  var s = 0.0; var a = 0.5;
+  var q = p * (per0 / W);
+  for (var i = 0; i < oct; i++) { s += a * noise4(q)[i]; q *= 2.0; a *= 0.5; }
+  return s;
+}
+// 3D value noise, 0..1
+fn vnoise3(p: vec3f) -> f32 {
+  let i = floor(p); let fr = p - i;
+  return textureSampleLevel(noiseVolume, noiseSmp, (i + fr * fr * (3.0 - 2.0 * fr) + 0.5) * (1.0 / ${NOISE_VOLUME}.0), 0.0).x;
+}
 
 // ------------------------------------------------------------ terrain
 fn pathX(z: f32) -> f32 {
@@ -371,7 +387,7 @@ fn sh9(n: vec3f) -> array<f32, 9> {
 fn skyIrradiance(n: vec3f) -> vec3f {
   let b = sh9(n);
   var e = vec3f(0.0);
-  for (var i = 0; i < 9; i++) { e += textureLoad(skySH, vec2i(i, 0), 0).rgb * b[i]; }
+  for (var i = 0; i < 9; i++) { e += skySH[i].rgb * b[i]; }
   return max(e, vec3f(0.0));
 }
 fn fogSkyColor(rd: vec3f) -> vec3f {
@@ -380,12 +396,8 @@ fn fogSkyColor(rd: vec3f) -> vec3f {
 
 // ------------------------------------------------------------ clouds (2D coverage shared by shadows)
 fn cloudCoverage(xz: vec2f) -> f32 {
-  let q = xz + F.cloud.xy;
-  let n = fbm(q, 4, 4, 131u) + 0.35 * fbm(q, 32, 2, 151u);
-  return n + F.cloud.z;
+  return textureSampleLevel(worldMap, noiseSmp, (xz + F.cloud.xy) / W, 0.0).x + F.cloud.z;
 }
-// light let through the cloud layer at a point q on the cloud plane
-fn cloudTransmit(q: vec2f) -> f32 { return 1.0 - 0.75 * smoothstep(0.02, 0.35, cloudCoverage(q)); }
 // where the ray from pw towards the light meets the cloud plane
 fn cloudPlane(pw: vec3f) -> vec2f {
   let L = F.lightDir.xyz;
@@ -399,10 +411,10 @@ fn causticsProcedural(pw: vec3f) -> f32 {
   let p = pw.xz - L.xz / max(L.y, 0.2) * pw.y * 0.75;
   let q1 = p * (4096.0 / W) + vec2f(t * 0.11, t * 0.07) % 4096.0;
   let q2 = p * (4096.0 / W) * 1.37 - vec2f(t * 0.09, -t * 0.12) % 4096.0;
-  let a = gnoise(q1, 4096, 171u);
-  let b = gnoise(q2 * 1.0, 8192, 173u);
+  let a = noise4(q1).x;
+  let b = noise4(q2).y;
   let c1 = sat(1.0 - abs(a - b) * 3.2);
-  let a2 = gnoise(q1 * 2.0 + 3.1, 8192, 177u);
+  let a2 = noise4(q1 * 2.0 + 3.1).z;
   let c2 = sat(1.0 - abs(a2 + b) * 3.2);
   return pow(c1, 5.0) * 1.0 + pow(c2, 5.0) * 0.6;
 }
@@ -530,15 +542,11 @@ fn occludedBox(hiz: texture_2d<f32>, c: vec3f, e: vec3f, bias: f32) -> bool {
 @group(1) @binding(0) var shadowTex: texture_depth_2d_array;
 @group(1) @binding(1) var shadowSmp: sampler_comparison;
 @group(1) @binding(2) var linSmp: sampler;
-@group(1) @binding(3) var cloudMap: texture_2d<f32>;
 
-// cloud shadows: one lookup in the per-frame cloud map, exact noise only beyond it
+// light let through the cloud layer on its way to pw
 fn cloudShadow(pw: vec3f) -> f32 {
   if (F.lightDir.y < 0.03) { return 1.0; }
-  let q = cloudPlane(pw);
-  let uv = (q - F.cloudMap.xy) * F.cloudMap.z + 0.5;
-  if (any(uv < vec2f(0.002)) || any(uv > vec2f(0.998))) { return cloudTransmit(q); }
-  return textureSampleLevel(cloudMap, linSmp, uv, 0.0).x;
+  return 1.0 - 0.75 * smoothstep(0.02, 0.35, cloudCoverage(cloudPlane(pw)));
 }
 
 var<private> POISSON: array<vec2f, 8> = array<vec2f, 8>(
@@ -590,12 +598,14 @@ fn shadowPoint(rel: vec3f) -> f32 {
 `;
 
 export {
-  CLOUD_ALT,
-  CLOUD_MAP_N,
-  CLOUD_MAP_SPAN,
   FRAME_FLOATS,
   FRAME_OFS,
   LEVELS,
+  NOISE_BINDING,
+  NOISE_TILE,
+  NOISE_TILE_CELLS,
+  NOISE_VOLUME,
+  WORLD_MAP,
   commonLibrary,
   frameStruct,
   hizLibrary,

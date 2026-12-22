@@ -205,6 +205,8 @@ fn pickTwo(w: array<f32, ${GROUND_COUNT}>) -> Pick {
   let s = max(w[a] + w[b], 1e-5);
   return Pick(a, b, w[a] / s, w[b] / s);
 }
+// crowns of the far forest: bumps of about 8 m
+fn crowns(q: vec2f) -> f32 { return noise4(q).x + 0.5 * noise4(q * 2.0).y; }
 fn isRocky(m: u32) -> bool { return m == G_ROCK || m == G_BASALT; }
 `,
   terrainWGSL = /* wgsl */ `${frameStruct}${commonLibrary}${shadowLibrary}${terrainVS}${shoreLibrary}${groundSampleLibrary}${groundShadingLibrary}${groundChoice}
@@ -236,16 +238,16 @@ fn isRocky(m: u32) -> bool { return m == G_ROCK || m == G_BASALT; }
   var crownShade = 1.0;
   if (crownW > 0.01) {
     let cq = pw.xz * (2048.0 / W);
-    let c0 = gnoise(cq, 2048, 231u) + 0.5 * gnoise(cq * 2.0, 4096, 233u);
-    let cx = gnoise(cq + vec2f(0.12, 0.0), 2048, 231u) + 0.5 * gnoise(cq * 2.0 + vec2f(0.24, 0.0), 4096, 233u);
-    let cz = gnoise(cq + vec2f(0.0, 0.12), 2048, 231u) + 0.5 * gnoise(cq * 2.0 + vec2f(0.0, 0.24), 4096, 233u);
+    let c0 = crowns(cq);
+    let cx = crowns(cq + vec2f(0.12, 0.0));
+    let cz = crowns(cq + vec2f(0.0, 0.12));
     n = normalize(n - vec3f(cx - c0, 0.0, cz - c0) * 9.0 * crownW);
     crownShade = mix(1.0, 0.45 + 0.9 * smoothstep(-0.4, 0.5, c0), crownW);
   }
   // low-frequency variation: metres (mn), tens of metres (big), half a kilometre (macroV)
-  let mn = fbm(pw.xz, 2048, 2, 211u);
-  let big = fbm(pw.xz, 256, 3, 213u);
-  let macroV = fbm(pw.xz, 32, 3, 215u);
+  let mn = fbmTile(pw.xz, 2048.0, 2);
+  let big = fbmTile(pw.xz, 256.0, 3);
+  let macroV = textureSampleLevel(worldMap, noiseSmp, pw.xz / W, 0.0).y;
 
   let beachH = 2.2 + mn * 1.2 + big * 0.8;
   let swash = swashAt(pw.xz, h);
@@ -281,7 +283,7 @@ fn isRocky(m: u32) -> bool { return m == G_ROCK || m == G_BASALT; }
   let pick = pickTwo(w);
 
   // ---- sample the two materials and blend them by height
-  let k = sat(gnoise(pw.xz * (1024.0 / W), 1024, 219u) * 0.7 + 0.5); // tile variant index
+  let k = sat(noise4(pw.xz * (1024.0 / W)).w * 0.7 + 0.5); // tile variant index
   let s0 = groundSurface(pick.m0, pw, n, dpx, dpy, k, isRocky(pick.m0) && n.y < 0.85);
   var g = s0;
   if (pick.w1 > 0.01) {
@@ -300,7 +302,7 @@ fn isRocky(m: u32) -> bool { return m == G_ROCK || m == G_BASALT; }
     alb = mix(alb, alb * vec3f(0.65, 0.6, 0.55), reefMask(pw.xz) * 0.6);
   }
   // far forest: the raised canopy shell
-  let canopy = mix(vec3f(0.035, 0.09, 0.025), vec3f(0.09, 0.16, 0.04), sat(gnoise(pw.xz * (2048.0 / W), 2048, 217u) * 1.6 + 0.5));
+  let canopy = mix(vec3f(0.035, 0.09, 0.025), vec3f(0.09, 0.16, 0.04), sat(noise4(pw.xz * (2048.0 / W)).z * 1.6 + 0.5));
   let canopyW = sat(shell * forest * 1.2) * landW;
   alb = mix(alb, canopy, canopyW);
   var rough = mix(g.rough, 0.8, canopyW);
@@ -333,7 +335,7 @@ fn isRocky(m: u32) -> bool { return m == G_ROCK || m == G_BASALT; }
     let fres = 0.02 + 0.98 * pow(1.0 - max(dot(nf, V), 0.0), 5.0);
     col = mix(col, col * vec3f(0.75, 0.88, 0.9), swash.sheet * 0.5);
     col += (skyBase(reflect(-V, nf)) * fres + lightAt(pw) * ggx(nf, V, L, 0.08) * sh) * swash.sheet * 0.8;
-    let foam = swash.edge * smoothstep(0.35, 0.65, gnoise(pw.xz * (16384.0 / W) * 2.0, 32768, 331u) + 0.5);
+    let foam = swash.edge * smoothstep(0.35, 0.65, noise4(pw.xz * (16384.0 / W) * 2.0).y + 0.5);
     col = mix(col, (lightAt(pw) * max(L.y, 0.0) * sh + ambientAt(vec3f(0.0, 1.0, 0.0), pw)) * 0.8, foam * 0.8);
   }
   // canopy translucency glow at grazing light (far forest)

@@ -58,7 +58,7 @@ export class ShadowPass {
   active;
   rendered = [];
 
-  constructor(device, shared, size, cloudMapView) {
+  constructor(device, shared, size) {
     this.device = device;
     this.size = size;
     this.texture = device.createTexture({
@@ -78,7 +78,7 @@ export class ShadowPass {
     this.sampleGroup = bindGroup(
       device,
       shared.shadow,
-      [this.arrayView, shared.compare, shared.linear, cloudMapView],
+      [this.arrayView, shared.compare, shared.linear],
       'shadow-sample',
     );
     this.matrices = Array.from({ length: CASCADE.length }, () => mat4.identity());
