@@ -7,6 +7,8 @@ import { foliageLibrary } from './leaves.js';
 
 // Binding of the flock state in the scatter's group 1.
 const FLOCK_BINDING = 4,
+  // Steps the packed wind phases of a vertex are quantised to.
+  WIND_STEPS = 2047,
   scatterWGSL = /* wgsl */ `${frameStruct}${commonLibrary}${hizLibrary}${cacheLibrary}${flockReadLibrary(1, FLOCK_BINDING)}
 struct SP {
   cell: f32, radius: f32, maxDist: f32, minDist: f32,
@@ -15,59 +17,116 @@ struct SP {
   lods: vec4f,                                      // distances where the next LOD slot takes over
   slot: vec4u, base: vec4u, cap: vec4u,
   band: f32, p0: f32, p1: f32, p2: f32,             // band: cross-fade overlap (fraction of the distance)
+  casts: vec4u,                                     // per slot: bit c set when it casts into shadow cascade c
+  shadowBase: vec4u,                                // per slot: first instance in each cascade's list
+  extent: vec4f,                                    // plant bounds: radius, lowest y, highest y, sway margin (0: none)
 };
 @group(1) @binding(0) var<uniform> P: SP;
 @group(1) @binding(1) var<storage, read_write> inst: array<vec4f>;
 @group(1) @binding(2) var<storage, read_write> args: array<atomic<u32>>;
 @group(1) @binding(3) var hiz: texture_2d<f32>;
+@group(1) @binding(5) var<storage, read_write> shadowInst: array<vec4f>;           // one list per cascade
+@group(1) @binding(6) var<storage, read_write> shadowArgs: array<atomic<u32>>;     // one set of draws per cascade
 
 // which model variant the next emitted instance uses (0..1)
 var<private> variantPick: f32 = 0.0;
 
-fn emit(rel: vec3f, a: vec4f, b: vec4f, dist: f32) {
-  // frustum culling (camera relative planes)
-  let c = rel + vec3f(0.0, a.w * P.bound * 0.5, 0.0);
-  let r = a.w * P.bound;
-  var vis = true;
+// Bounding box of an instance (centre relative to the camera, half size). Plants
+// have tight bounds, widened by their lean and sway; animals and landmarks a loose cube.
+struct Bounds { c: vec3f, e: vec3f };
+fn boundsOf(rel: vec3f, scale: f32, lean: f32) -> Bounds {
+  let x = P.extent;
+  if (x.x == 0.0) {
+    let r = scale * P.bound;
+    return Bounds(rel + vec3f(0.0, r * 0.5, 0.0), vec3f(r));
+  }
+  let m = x.w + abs(lean) * max(x.x, x.z);
+  return Bounds(rel + vec3f(0.0, (x.y + x.z) * 0.5 * scale, 0.0), vec3f(x.x + m, (x.z - x.y) * 0.5 + m, x.x + m) * scale);
+}
+// on screen, and not hidden behind what was drawn last frame
+fn seen(b: Bounds) -> bool {
   for (var i = 0; i < 6; i++) {
     let pl = F.frustum[i];
-    if (dot(pl.xyz, c) + pl.w < -r) { vis = false; }
+    if (dot(pl.xyz, b.c) + dot(abs(pl.xyz), b.e) + pl.w < 0.0) { return false; }
   }
-  if (dist > P.keepDist) {
-    // off screen, or hidden behind what was drawn last frame (and too far to cast a shadow)
-    if (!vis || occludedBox(hiz, c, vec3f(r), 1.0)) { return; }
-  }
+  return !occludedBox(hiz, b.c, b.e, 1.0);
+}
+// inside a shadow cascade's map, or anywhere between it and the light
+fn inCascade(b: Bounds, c: u32) -> bool {
+  let vp = F.lightVP[c];
+  let p = (vp * vec4f(b.c, 1.0)).xyz;
+  let e = abs(vp[0].xyz) * b.e.x + abs(vp[1].xyz) * b.e.y + abs(vp[2].xyz) * b.e.z;
+  return abs(p.x) - e.x < 1.0 && abs(p.y) - e.y < 1.0 && p.z - e.z < 1.0;
+}
+
+// Every view gets its own list: the camera only what it can see, each shadow
+// cascade only the casters that can reach its map (also the ones off screen).
+fn emit(rel: vec3f, a: vec4f, b: vec4f, dist: f32) {
+  let bounds = boundsOf(rel, a.w, b.y);
+  let visible = seen(bounds);
   let v = min(u32(variantPick * f32(P.variants)), P.variants - 1u);
   for (var k = 0u; k < P.lodCount; k++) {
     // LOD k covers (lods[k-1], lods[k]], reaching back by the cross-fade band
     if (k > 0u && dist <= P.lods[k - 1u] * (1.0 - P.band)) { continue; }
     if (k + 1u < P.lodCount && dist > P.lods[k]) { continue; }
     let j = v * P.lodCount + k;
-    let idx = atomicAdd(&args[P.slot[j] * 5u + 1u], 1u);
-    if (idx >= P.cap[j]) { continue; }
-    let o = (P.base[j] + idx) * 2u;
-    inst[o] = a;
-    inst[o + 1u] = b;
+    if (visible) {
+      let idx = atomicAdd(&args[P.slot[j] * 5u + 1u], 1u);
+      if (idx < P.cap[j]) {
+        let o = (P.base[j] + idx) * 2u;
+        inst[o] = a;
+        inst[o + 1u] = b;
+      }
+    }
+  }
+  if (visible || dist <= P.keepDist) { emitCaster(bounds, v * P.lodCount, a, b, dist); }
+}
+
+// Adds an instance to the lists of the cascades it can cast into. The far
+// cascades' texels are too coarse for the finest mesh: they take the next one.
+fn emitCaster(bounds: Bounds, first: u32, a: vec4f, b: vec4f, dist: f32) {
+  let near = select(0u, 1u, P.lodCount > 1u && dist > P.lods[0]);
+  let draws = arrayLength(&shadowArgs) / 15u; // per cascade
+  for (var c = 0u; c < 3u; c++) {
+    let j = first + select(near, min(1u, P.lodCount - 1u), c > 0u);
+    if ((P.casts[j] & (1u << c)) == 0u || !inCascade(bounds, c)) { continue; }
+    let idx = atomicAdd(&shadowArgs[(c * draws + P.slot[j]) * 5u + 1u], 1u);
+    if (idx < P.cap[j]) {
+      let o = (c * (arrayLength(&shadowInst) / 6u) + P.shadowBase[j] + idx) * 2u;
+      shadowInst[o] = a;
+      shadowInst[o + 1u] = b;
+    }
   }
 }
 
+// Animals and landmarks: a fixed number of each, placed by their own rules. A
+// separate pipeline, so the plants' shader stays free of their code.
 @compute @workgroup_size(8, 8, 1)
-fn main(@builtin(global_invocation_id) gid: vec3u) {
+fn counted(@builtin(global_invocation_id) gid: vec3u) {
   let kind = P.kind;
   let t = F.camPos.w;
-  if (kind == ${TYPE.fish}u) { fish(gid.x + gid.y * 64u); return; }
-  if (kind == ${TYPE.bird}u) { bird(gid.x + gid.y * 64u); return; }
-  if (kind == ${TYPE.manta}u || kind == ${TYPE.turtle}u) { cruiser(gid.x + gid.y * 64u, kind, t); return; }
-  if (kind == ${TYPE.dolphin}u) { dolphin(gid.x + gid.y * 64u, t); return; }
-  if (kind == ${TYPE.butterfly}u) { butterfly(gid.x + gid.y * 64u, t); return; }
-  if (kind == ${TYPE.shark}u || kind == ${TYPE.ray}u) { cruiser(gid.x + gid.y * 64u, kind, t); return; }
-  if (kind == ${TYPE.jelly}u) { jelly(gid.x + gid.y * 64u, t); return; }
-  if (kind == ${TYPE.crab}u) { crab(gid.x + gid.y * 64u, t); return; }
-  if (kind == ${TYPE.parrot}u) { parrot(gid.x + gid.y * 64u, t); return; }
+  let i = gid.x + gid.y * 64u;
+  switch (kind) {
+    case ${TYPE.fish}u: { fish(i); }
+    case ${TYPE.bird}u: { bird(i); }
+    case ${TYPE.dolphin}u: { dolphin(i, t); }
+    case ${TYPE.butterfly}u: { butterfly(i, t); }
+    case ${TYPE.jelly}u: { jelly(i, t); }
+    case ${TYPE.crab}u: { crab(i, t); }
+    case ${TYPE.parrot}u: { parrot(i, t); }
+    case ${TYPE.manta}u, ${TYPE.turtle}u, ${TYPE.shark}u, ${TYPE.ray}u: { cruiser(i, kind, t); }
+    default: { landmark(i, kind, t); }
+  }
+}
+
+// Plants, rocks and corals: at most one per cell of a lattice around the camera.
+@compute @workgroup_size(8, 8, 1)
+fn lattice(@builtin(global_invocation_id) gid: vec3u) {
+  let kind = P.kind;
+  let t = F.camPos.w;
   // reef life is only worth placing when the camera is near the water
   let reefLife = isCoral(kind) || kind == ${TYPE.seagrass}u || kind == ${TYPE.anemone}u || kind == ${TYPE.clownfish}u || kind == ${TYPE.starfish}u;
   if (reefLife && F.camPos.y > 45.0) { return; }
-  if (kind >= ${TYPE.ship}u && kind <= ${TYPE.barrel}u) { landmark(gid.x + gid.y * 64u, kind, t); return; }
   let R = i32(P.radius);
   if (gid.x > u32(2 * R) || gid.y > u32(2 * R)) { return; }
   let cs = P.cell;
@@ -454,39 +513,28 @@ fn bird(i: u32) {
   emit(rel, vec4f(b.pos, 0.9 + hf(fj + 2u) * 0.4), vec4f(atan2(b.vel.x, b.vel.z), b.bank, hf(b.key + 6u), hf(fj) * 100.0), dist);
 }
 `,
-  // After the scatter: clamp each slot's instance count to its capacity and lay
-  // the slots end to end (triangle corners), so the visibility pass draws every
-  // prop with one non-indexed draw.
+  // Where a draw slot's mesh and instances live, for the visibility buffer.
   slotInfoLibrary = /* wgsl */ `
 struct SlotInfo {
-  firstIndex: u32, baseVertex: u32, indexCount: u32, instBase: u32,
+  firstIndex: u32, baseVertex: u32, slot: u32, instBase: u32,
   fade: vec4f,  // distances: fade in from x to y, fade out from z to w (LOD cross-fade)
 };
 `,
-  MAX_SLOTS = 64,
-  finalizeWGSL = /* wgsl */ `${slotInfoLibrary}
+  // After the scatter: clamp the instance counts of the camera's and the cascades' draws to the slot capacities.
+  finalizeWGSL = /* wgsl */ `
 @group(0) @binding(0) var<storage, read_write> args: array<u32>;
-@group(0) @binding(1) var<storage, read> caps: array<u32>;
-@group(0) @binding(2) var<storage, read> slots: array<SlotInfo>;
-@group(0) @binding(3) var<storage, read_write> starts: array<u32>;  // first corner of each slot, then the total
-@group(0) @binding(4) var<storage, read_write> draw: array<u32, 4>; // drawIndirect arguments
-var<workgroup> corners: array<u32, ${MAX_SLOTS}>;
-@compute @workgroup_size(${MAX_SLOTS})
-fn main(@builtin(local_invocation_index) i: u32) {
+@group(0) @binding(1) var<storage, read_write> shadowArgs: array<u32>;
+@group(0) @binding(2) var<storage, read> caps: array<u32>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
   let n = arrayLength(&caps);
-  var c = 0u;
-  if (i < n) {
-    let k = min(args[i * 5u + 1u], caps[i]);
-    args[i * 5u + 1u] = k;
-    c = k * slots[i].indexCount;
+  let i = gid.x;
+  if (i >= n) { return; }
+  args[i * 5u + 1u] = min(args[i * 5u + 1u], caps[i]);
+  for (var c = 0u; c < 3u; c++) {
+    let k = (c * n + i) * 5u + 1u;
+    shadowArgs[k] = min(shadowArgs[k], caps[i]);
   }
-  corners[i] = c;
-  workgroupBarrier();
-  if (i != 0u) { return; }
-  var total = 0u;
-  for (var j = 0u; j < n; j++) { starts[j] = total; total += corners[j]; }
-  starts[n] = total;
-  draw = array<u32, 4>(total, 1u, 0u, 0u);
 }
 `,
   propVS = /* wgsl */ `
@@ -532,20 +580,21 @@ fn unpackLeafUV(x: f32) -> vec3f {
 // Trees in the wind, in three layers: the whole tree sways (bending with the
 // square of the height), each limb bends on its own (neighbouring twigs
 // together, weighted by flex), and the leaves flutter. Mesh units, tree frame.
-fn treeWind(p: vec3f, flex: f32, ph: f32, t: f32, gust: f32, yaw: f32, leaf: bool) -> vec3f {
+fn treeWind(p: vec3f, flex: f32, wind: f32, ph: f32, t: f32, gust: f32, yaw: f32, leaf: bool) -> vec3f {
   let sway = (sin(t * 0.55 + ph) * 0.7 + sin(t * 1.13 + ph * 1.7) * 0.3) * gust;
   let windDir = rotY(vec3f(0.94, 0.0, 0.34), -yaw);
   var d = windDir * (0.4 + sway) * 0.012 * p.y * p.y;
-  let bp = vnoise3(p * 3.0) * TAU + ph;
+  let bp = floor(wind / ${WIND_STEPS + 1}.0) / ${WIND_STEPS}.0 * TAU + ph;
   d += vec3f(sin(t * 1.6 + bp), 0.4 * sin(t * 2.1 + bp), cos(t * 1.3 + bp)) * 0.007 * flex * gust;
   if (leaf) {
-    let lp = vnoise3(p * 40.0) * TAU;
+    let lp = (wind % ${WIND_STEPS + 1}.0) / ${WIND_STEPS}.0 * TAU;
     d += vec3f(sin(t * 8.0 + lp), cos(t * 9.5 + lp), sin(t * 7.0 + lp * 1.3)) * 0.0018 * (0.5 + gust);
   }
   return d;
 }
 
-fn propVertex(pos: vec3f, nrm: vec3f, ex: vec4f, a: vec4f, b: vec4f) -> PV {
+// wind: noise phases of the limb and the leaf at this vertex, precomputed (see render/prop-meshes.js)
+fn propVertex(pos: vec3f, nrm: vec3f, ex: vec4f, wind: f32, a: vec4f, b: vec4f) -> PV {
   let mat = u32(ex.x + 0.5);
   if (mat == ${MAT.card}u) { return cardVertex(pos, ex, a, b); }
   let t = F.camPos.w;
@@ -566,7 +615,7 @@ fn propVertex(pos: vec3f, nrm: vec3f, ex: vec4f, a: vec4f, b: vec4f) -> PV {
     p += w * amp * flex * gust;
   }
   let foliage = mat == ${MAT.foliage}u;
-  if (mat == 3u || mat == 6u || mat == 15u || foliage) { p += treeWind(pos, flex, ph, t, gust, b.x, foliage); }
+  if (mat == 3u || mat == 6u || mat == 15u || foliage) { p += treeWind(pos, flex, wind, ph, t, gust, b.x, foliage); }
   if (mat == 11u || mat == 10u) {
     let cur = vec2f(sin(t * 0.8 + ph + p.y * 1.3), cos(t * 0.6 + ph * 1.7 + p.y)) * flex * flex;
     p += vec3f(cur.x, 0.0, cur.y) * select(0.16, 0.05, mat == 10u);
@@ -923,8 +972,8 @@ struct Cascade { vp: mat4x4f };
 @group(1) @binding(0) var<uniform> CS: Cascade;
 struct SO { @builtin(position) pos: vec4f, @location(0) uv: vec3f, @location(1) @interpolate(flat) leaf: u32 };
 @vertex fn vs(@location(0) pos: vec3f, @location(1) nrm: vec3f, @location(2) ex: vec4f,
-              @location(3) a: vec4f, @location(4) b: vec4f) -> SO {
-  let o = propVertex(pos, nrm, ex, a, b);
+              @location(3) a: vec4f, @location(4) b: vec4f, @location(5) wind: f32) -> SO {
+  let o = propVertex(pos, nrm, ex, wind, a, b);
   return SO(CS.vp * vec4f(o.rel, 1.0), o.lp, u32(o.mat == ${MAT.foliage}u));
 }
 @fragment fn fs(in: SO) {
@@ -939,8 +988,8 @@ struct SO { @builtin(position) pos: vec4f, @location(0) uv: vec3f, @location(1) 
   cardBakeWGSL = /* wgsl */ `${frameStruct}${commonLibrary}${propVS}${propSurface}${foliageLibrary(2, 0)}${foliageSurfaceLibrary}
 struct BakeU { right: vec4f, up: vec4f, dir: vec4f };   // right.w radius, up.w centre height
 @group(1) @binding(0) var<uniform> B: BakeU;
-@vertex fn vs(@location(0) pos: vec3f, @location(1) nrm: vec3f, @location(2) ex: vec4f) -> PV {
-  var o = propVertex(pos, nrm, ex, vec4f(F.camPos.xyz, 1.0), vec4f(0.0, 0.0, 0.5, 0.0));
+@vertex fn vs(@location(0) pos: vec3f, @location(1) nrm: vec3f, @location(2) ex: vec4f, @location(5) wind: f32) -> PV {
+  var o = propVertex(pos, nrm, ex, wind, vec4f(F.camPos.xyz, 1.0), vec4f(0.0, 0.0, 0.5, 0.0));
   let p = o.rel - vec3f(0.0, B.up.w, 0.0);
   o.pos = vec4f(dot(p, B.right.xyz) / B.right.w, dot(p, B.up.xyz) / B.right.w, 0.5 - 0.5 * dot(p, B.dir.xyz) / B.right.w, 1.0);
   return o;
@@ -984,7 +1033,6 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 `;
 
 export {
-  MAX_SLOTS,
   cardBakeWGSL,
   cardMipWGSL,
   finalizeWGSL,

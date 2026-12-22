@@ -1,6 +1,4 @@
-// Visibility buffer for the props. One non-indexed draw covers every slot:
-// the vertex shader finds its slot, instance and triangle corner from the
-// vertex index and fetches the geometry itself. The raster pass only stores
+// Visibility buffer for the props. The raster pass only stores
 // (slot, instance, triangle) per pixel; a fullscreen resolve then rebuilds
 // that triangle, interpolates it at the pixel and shades each pixel once,
 // however many layers of foliage overlap there.
@@ -12,22 +10,23 @@ import { foliageLibrary } from './leaves.js';
 
 // Visibility texel with no prop.
 const EMPTY = 0xff_ff_ff_ff,
+  // Floats per vertex of the merged prop meshes (see render/prop-meshes.js).
+  VERTEX_FLOATS = 11,
   ID_FORMAT = 'rg32uint',
   // First binding of the leaf textures in group 2, after the geometry and impostor atlas.
-  LEAF_BINDING = 7,
+  LEAF_BINDING = 6,
   // Geometry, impostor atlas and leaf textures shared by the raster and resolve
   // passes (group 2).
 
   propData = /* wgsl */ `${slotInfoLibrary}${foliageLibrary(2, LEAF_BINDING)}
 @group(2) @binding(0) var cardAlb: texture_2d_array<f32>;
 @group(2) @binding(1) var cardNrm: texture_2d_array<f32>;
-@group(2) @binding(2) var<storage, read> verts: array<f32>;      // 10 floats per vertex
+@group(2) @binding(2) var<storage, read> verts: array<f32>;      // ${VERTEX_FLOATS} floats per vertex
 @group(2) @binding(3) var<storage, read> indices: array<u32>;
 @group(2) @binding(4) var<storage, read> inst: array<vec4f>;     // 2 per instance
 @group(2) @binding(5) var<storage, read> slots: array<SlotInfo>;
-@group(2) @binding(6) var<storage, read> starts: array<u32>;
 
-const VERTEX_FLOATS: u32 = 10u;
+const VERTEX_FLOATS: u32 = ${VERTEX_FLOATS}u;
 
 // one corner of triangle tri of instance ii in slot s, animated and placed
 fn propCorner(s: u32, ii: u32, tri: u32, corner: u32) -> PV {
@@ -37,14 +36,13 @@ fn propCorner(s: u32, ii: u32, tri: u32, corner: u32) -> PV {
   let nrm = vec3f(verts[v + 3u], verts[v + 4u], verts[v + 5u]);
   let ex = vec4f(verts[v + 6u], verts[v + 7u], verts[v + 8u], verts[v + 9u]);
   let o = (si.instBase + ii) * 2u;
-  return propVertex(pos, nrm, ex, inst[o], inst[o + 1u]);
+  return propVertex(pos, nrm, ex, verts[v + 10u], inst[o], inst[o + 1u]);
 }
 
-// How much of instance ii in slot s is drawn: (fade in, fade out) by the
-// instance's distance, for the dithered cross-fade between neighbouring LODs.
-fn slotFade(s: u32, ii: u32) -> vec2f {
-  let f = slots[s].fade;
-  let d = length(inst[(slots[s].instBase + ii) * 2u].xz - F.camPos.xz);
+// How much of the instance at a is drawn: (fade in, fade out) by its distance and
+// the slot's fade bands f, for the dithered cross-fade between neighbouring LODs.
+fn slotFade(f: vec4f, a: vec4f) -> vec2f {
+  let d = length(a.xz - F.camPos.xz);
   return vec2f(smoothstep(f.x, f.y, d), smoothstep(f.z, f.w, d));
 }
 // Complementary dithering: a fading-out LOD keeps the pixels with noise above
@@ -108,33 +106,22 @@ struct VO {
   @location(6) @interpolate(flat) fade: vec2f,
 };
 
-// the slot owning corner v: the last one starting at or before it
-fn slotOf(v: u32) -> u32 {
-  var lo = 0u;
-  var hi = arrayLength(&slots);
-  while (lo + 1u < hi) {
-    let mid = (lo + hi) / 2u;
-    if (starts[mid] <= v) { lo = mid; } else { hi = mid; }
-  }
-  return lo;
-}
-
-@vertex fn vs(@builtin(vertex_index) v: u32) -> VO {
-  let s = slotOf(v);
-  let local = v - starts[s];
-  let count = slots[s].indexCount;
-  let ii = local / count;
-  let c = local % count;
-  let p = propCorner(s, ii, c / 3u, c % 3u);
+// An indexed draw per slot, so shared vertices are shaded once. The triangle id
+// comes from its first vertex (see provoke in render/prop-meshes.js); slot and
+// fade are the slot's SlotInfo, read as constant vertex attributes.
+@vertex fn vs(@builtin(instance_index) ii: u32, @location(0) pos: vec3f, @location(1) nrm: vec3f, @location(2) ex: vec4f,
+              @location(3) a: vec4f, @location(4) b: vec4f, @location(5) wind: f32, @location(6) tri: u32,
+              @location(7) slot: u32, @location(8) fade: vec4f) -> VO {
+  let p = propVertex(pos, nrm, ex, wind, a, b);
   var o: VO;
   o.pos = F.viewProj * vec4f(p.rel, 1.0);
   o.lp = p.lp;
   o.ex = p.ex;
   o.mat = p.mat;
-  o.id = vec2u((s << 24u) | ii, c / 3u);
+  o.id = vec2u((slot << 24u) | ii, tri);
   o.rel = p.rel;
   o.n = p.n;
-  o.fade = slotFade(s, ii);
+  o.fade = slotFade(fade, a);
   return o;
 }
 

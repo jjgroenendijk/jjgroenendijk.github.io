@@ -1,7 +1,10 @@
 // Bind group layouts and samplers shared across passes.
-import { bindLayout, entry, flags } from '../core/gpu.js';
+import { at, bindLayout, entry, flags } from '../core/gpu.js';
+import { NOISE_BINDING } from '../shaders/common.js';
 
-export const DEPTH = 'depth32float',
+// The noise sampler follows the three noise textures.
+const NOISE_SAMPLER = 3,
+  DEPTH = 'depth32float',
   HDR = 'rgba16float',
   createShared = (device) => {
     const ALL = flags(GPUShaderStage.VERTEX, GPUShaderStage.FRAGMENT, GPUShaderStage.COMPUTE),
@@ -12,17 +15,20 @@ export const DEPTH = 'depth32float',
         // Sky radiance LUT
         entry.texture('float', '2d', ALL),
         // Sky irradiance SH9
-        entry.texture('float', '2d', ALL),
+        entry.uniform(),
         // Caustics
         entry.texture('float', '2d', ALL),
         entry.sampler('filtering', ALL),
+        // Baked noise: world map, repeating tile, 3D value noise and their sampler
+        at(NOISE_BINDING, entry.texture('float', '2d', ALL)),
+        at(NOISE_BINDING + 1, entry.texture('float', '2d', ALL)),
+        at(NOISE_BINDING + 2, entry.texture('float', '3d', ALL)),
+        at(NOISE_BINDING + NOISE_SAMPLER, entry.sampler('filtering', ALL)),
       ]),
       shadow = bindLayout(device, 'shadow', [
         entry.texture('depth', '2d-array'),
         entry.sampler('comparison'),
         entry.sampler('filtering'),
-        // Cloud shadow map
-        entry.texture(),
       ]),
       cascade = bindLayout(device, 'cascade', [entry.uniform(false, GPUShaderStage.VERTEX)]),
       linear = device.createSampler({
@@ -47,3 +53,5 @@ export const DEPTH = 'depth32float',
     depthWriteEnabled: isWritten,
     format: DEPTH,
   });
+
+export { DEPTH, HDR, createShared, depthState };

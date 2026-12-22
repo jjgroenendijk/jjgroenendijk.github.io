@@ -4,6 +4,7 @@
 // refreshed so far horizon shadows follow the sun without frame-time spikes.
 import {
   BAKE_BYTES,
+  BAKE_WORKGROUP,
   CACHE_LAYERS,
   GRID_M,
   SIDE,
@@ -18,27 +19,30 @@ import { DEPTH, HDR, depthState } from './layouts.js';
 import { at, bindGroup, bindLayout, buffer, bufferWithData, entry, flags, shader } from '../core/gpu.js';
 import { LEVELS } from '../shaders/common.js';
 
-// Cache bake mode per level, as needsBake in the shader reads it.
-const BAKE = { all: 2, keep: 0, scrolled: 1 },
-  // The bake parameters' binding in the cache group.
-  BAKE_BINDING = 6,
-  BAKE_WORKGROUP = 8,
+// The bake parameters' binding in the cache group, and the most rectangles baked per frame: a column strip and a row
+// strip per level, and the refresh band.
+const BAKE_BINDING = 6,
+  BAKE_JOBS = LEVELS * 2 + 1,
+  BAKE_STRIDE = 256,
   // Cell size of the finest level (m).
   BASE_CELL = 0.5,
   // Per cluster: first index, index count, level, tile.
   CLUSTER_WORDS = 4,
   // An indexed indirect draw: five u32 arguments.
   DRAW_ARGS_BYTES = 20,
+  // The culled draws in the arguments and index buffers.
+  DRAWS = { land: 0, sea: 1 },
   // Finer levels carry no horizon shadow.
   FIRST_SHADOWED = 2,
-  FLOAT_BYTES = 4,
+  RECT_ROWS = 3,
+  U32_BYTES = 4,
   // Half-width (in cells) of the hole a ring level leaves for the finer level inside it.
   HOLE = GRID_M / 2 - 1,
   INDEX_BYTES = 4,
   // A vec4f per level: centre xz, cell size, and whether it is the outermost level.
   LEVEL_FLOATS = 4,
-  // Horizon shadow rows re-baked per frame.
-  REFRESH_ROWS = 16,
+  // Horizon shadow rows re-baked per frame: every far level once in about six seconds, while the sun moves 1.5 degrees.
+  REFRESH_ROWS = 4,
   // Conservative terrain height range (incl. waves and canopy shell).
   Y_RANGE = { max: 450, min: -70 },
   // Is the box [lo, hi] (camera relative) at least partly inside all planes? Tests the corner furthest along each
@@ -105,7 +109,7 @@ const BAKE = { all: 2, keep: 0, scrolled: 1 },
 export class TerrainPass {
   // Created by the constructor's helpers.
   bakeBuffer;
-  bakeData;
+  bakeJobs = [];
   cache;
   cacheLayout;
   cachePipeline;
@@ -149,17 +153,16 @@ export class TerrainPass {
       usage: flags(GPUTextureUsage.STORAGE_BINDING, GPUTextureUsage.TEXTURE_BINDING),
     });
     this.cacheView = this.cache.createView({ dimension: '2d-array' });
-    this.bakeData = new Float32Array(BAKE_BYTES / FLOAT_BYTES);
     this.bakeBuffer = buffer(
       device,
-      BAKE_BYTES,
+      BAKE_JOBS * BAKE_STRIDE,
       flags(GPUBufferUsage.UNIFORM, GPUBufferUsage.COPY_DST),
       'terrain-bake',
     );
     this.cacheLayout = bindLayout(device, 'terrain-cache', [
       entry.uniform(),
       entry.storageTexture('rgba32float', '2d-array'),
-      at(BAKE_BINDING, entry.uniform()),
+      at(BAKE_BINDING, entry.uniform(true)),
     ]);
     this.cachePipeline = device.createComputePipelineAsync({
       compute: { entryPoint: 'main', module: shader(device, terrainCacheWGSL, 'terrain-cache') },
@@ -174,20 +177,20 @@ export class TerrainPass {
     let maxIndices = 0;
     for (let level = 0; level < LEVELS; level += 1)
       for (const [t, [first, count]] of this.rangesOf(level).entries()) {
-        clusters.push(first, count, level, t);
+        if (count) clusters.push(first, count, level, t);
         maxIndices += count;
       }
     this.clusterCount = clusters.length / CLUSTER_WORDS;
     this.clusterBuffer = bufferWithData(device, new Uint32Array(clusters), GPUBufferUsage.STORAGE, 'terrain-clusters');
     this.drawArgs = buffer(
       device,
-      DRAW_ARGS_BYTES,
+      DRAW_ARGS_BYTES * 2,
       flags(GPUBufferUsage.STORAGE, GPUBufferUsage.INDIRECT, GPUBufferUsage.COPY_DST),
       'terrain-draw',
     );
     this.drawIndices = buffer(
       device,
-      maxIndices * INDEX_BYTES,
+      maxIndices * INDEX_BYTES * 2,
       flags(GPUBufferUsage.STORAGE, GPUBufferUsage.INDEX),
       'terrain-visible-indices',
     );
@@ -246,12 +249,13 @@ export class TerrainPass {
   }
 
   // Snap each level to its own lattice and decide what the cache bake has to
-  // do per level (see needsBake in the shader). Returns per-level vec4 data.
+  // do per level (see the bake shader). Returns per-level vec4 data.
   updateLevels(cam, isForced = false) {
     const data = new Float32Array(LEVELS * LEVEL_FLOATS);
+    this.bakeJobs = [];
     for (let level = 0; level < LEVELS; level += 1) this.snapLevel(level, cam, isForced, data);
     this.queueRefreshBand();
-    this.device.queue.writeBuffer(this.bakeBuffer, 0, this.bakeData);
+    this.writeBakeJobs();
     this.levelData = data;
     this.cam = cam;
     return { data };
@@ -262,12 +266,9 @@ export class TerrainPass {
     const cell = BASE_CELL * 2 ** level,
       lattice = cell * 2,
       [cx, cz] = [Math.floor(cam[0] / lattice) * lattice, Math.floor(cam[2] / lattice) * lattice],
-      previous = this.centers[level],
-      [px, pz] = previous ?? [cx, cz];
-    let mode = BAKE.keep;
-    if (isForced || !previous) mode = BAKE.all;
-    else if (previous[0] !== cx || previous[1] !== cz) mode = BAKE.scrolled;
-    this.bakeData.set([px, pz, mode, 0], level * LEVEL_FLOATS);
+      previous = this.centers[level];
+    if (isForced || !previous) this.queueScroll(level, SIDE, SIDE);
+    else this.queueScroll(level, (cx - previous[0]) / cell, (cz - previous[1]) / cell);
     this.centers[level] = [cx, cz];
     data.set([cx, cz, cell, Number(level === LEVELS - 1)], level * LEVEL_FLOATS);
   }
@@ -278,23 +279,43 @@ export class TerrainPass {
       k = this.refreshCursor % ((LEVELS - FIRST_SHADOWED) * bands),
       row = (k % bands) * REFRESH_ROWS;
     this.refreshCursor += 1;
-    this.bakeData.set([FIRST_SHADOWED + Math.floor(k / bands), row, row + REFRESH_ROWS, 0], LEVELS * LEVEL_FLOATS);
+    this.queueBake(FIRST_SHADOWED + Math.floor(k / bands), [0, row, SIDE, Math.min(REFRESH_ROWS, SIDE - row)], false);
+  }
+
+  // The columns and rows that a move of a level by (dx, dz) cells brings into its window.
+  queueScroll(level, dx, dz) {
+    const columns = Math.min(Math.abs(dx), SIDE),
+      rows = Math.min(Math.abs(dz), SIDE);
+    if (columns > 0) this.queueBake(level, [Number(dx > 0) * (SIDE - columns), 0, columns, SIDE], true);
+    if (rows > 0 && columns < SIDE) this.queueBake(level, [0, Number(dz > 0) * (SIDE - rows), SIDE, rows], true);
+  }
+
+  // Bakes the texels of a level inside rect: [first column, first row, columns, rows].
+  queueBake(level, rect, isFresh) {
+    this.bakeJobs.push({ params: [...rect, level, Number(isFresh)], texels: rect[2] * rect[RECT_ROWS] });
+  }
+
+  writeBakeJobs() {
+    const data = new Uint32Array((this.bakeJobs.length * BAKE_STRIDE) / U32_BYTES);
+    for (const [index, job] of this.bakeJobs.entries()) data.set(job.params, (index * BAKE_STRIDE) / U32_BYTES);
+    this.device.queue.writeBuffer(this.bakeBuffer, 0, data);
   }
 
   cacheBindGroup(frameBuffer) {
     return bindGroup(
       this.device,
       this.cacheLayout,
-      [frameBuffer, this.cacheView, at(BAKE_BINDING, this.bakeBuffer)],
+      [frameBuffer, this.cacheView, at(BAKE_BINDING, { buffer: this.bakeBuffer, size: BAKE_BYTES })],
       'terrain-cache',
     );
   }
 
   bake(pass, group) {
     pass.setPipeline(this.cachePipeline);
-    pass.setBindGroup(0, group);
-    const n = Math.ceil(SIDE / BAKE_WORKGROUP);
-    pass.dispatchWorkgroups(n, n, LEVELS);
+    for (const [index, { texels }] of this.bakeJobs.entries()) {
+      pass.setBindGroup(0, group, [index * BAKE_STRIDE]);
+      pass.dispatchWorkgroups(Math.ceil(texels / BAKE_WORKGROUP));
+    }
   }
 
   // Visible tile ranges for a set of camera-relative clip planes, merged into
@@ -353,10 +374,16 @@ export class TerrainPass {
     pass.end();
   }
 
-  // The visible grid in one draw, with the arguments written by cull().
-  drawCulled(pass) {
-    pass.setIndexBuffer(this.drawIndices, 'uint32');
-    pass.drawIndexedIndirect(this.drawArgs, 0);
+  // The visible tiles of the land or the sea in one draw, with the arguments written by cull().
+  drawCulled(pass, which) {
+    const half = this.drawIndices.size / 2;
+    pass.setIndexBuffer(this.drawIndices, 'uint32', which * half, half);
+    pass.drawIndexedIndirect(this.drawArgs, which * DRAW_ARGS_BYTES);
+  }
+
+  // The sea surface on the same grid; the caller sets the water pipeline and its groups.
+  drawSea(pass) {
+    this.drawCulled(pass, DRAWS.sea);
   }
 
   draw(pass, frameGroup, shadowGroup) {
@@ -364,7 +391,7 @@ export class TerrainPass {
     pass.setBindGroup(0, frameGroup);
     pass.setBindGroup(1, shadowGroup);
     pass.setBindGroup(2, this.groundGroup);
-    this.drawCulled(pass);
+    this.drawCulled(pass, DRAWS.land);
   }
 
   drawShadow(pass, frameGroup, cascadeGroup, draws) {

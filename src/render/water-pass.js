@@ -118,7 +118,7 @@ export class WaterPass {
     pass.setBindGroup(0, frameGroup);
     pass.setBindGroup(1, shadowGroup);
     pass.setBindGroup(2, this.sceneGroup);
-    terrain.drawCulled(pass);
+    terrain.drawSea(pass);
     pass.setPipeline(this.particlePipeline);
     pass.draw(QUAD_VERTICES, PARTICLES);
     pass.end();

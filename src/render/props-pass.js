@@ -1,28 +1,29 @@
 // Vegetation, rocks, corals and wildlife. A compute shader scatters instances
-// around the camera every frame (frustum culled, LOD selected) straight into
-// GPU buffers that feed indirect draws: no per-instance CPU work at all.
-// The camera view draws them all at once through the visibility buffer
-// (PropsVisibility); the shadow cascades draw slot by slot.
-import { CARDS, CARD_SIZE, CARD_VIEWS } from '../scene/catalog.js';
-
-import { MAX_SLOTS, cardBakeWGSL, cardMipWGSL, finalizeWGSL, propShadowWGSL, scatterWGSL } from '../shaders/props.js';
+// around the camera every frame straight into GPU buffers that feed indirect
+// draws: no per-instance CPU work at all. Culling is per view: the camera's list
+// holds what it can see (frustum and Hi-Z), each shadow cascade's list only the
+// casters that reach its map. The camera's draws fill the visibility buffer
+// (PropsVisibility).
 import {
+  CASCADES,
   PARAM_BYTES,
   PARAM_STRIDE,
+  SLOT_BYTES,
   U32_BYTES,
-  WORKGROUP,
   buildLayers,
-  cardBakeData,
   cardFrame,
   cardVec,
-  castsShadow,
-  mergeMeshes,
+  isCaster,
   packScatterUniforms,
   packSlots,
   setFades,
 } from './scatter-layout.js';
+import { MESH_BUFFER, mergeMeshes } from './prop-meshes.js';
 import { bindGroup, bindLayout, buffer, bufferWithData, entry, flags, shader } from '../core/gpu.js';
+import { finalizeWGSL, propShadowWGSL, scatterWGSL } from '../shaders/props.js';
+import { CARDS } from '../scene/catalog.js';
 import { DEPTH } from './layouts.js';
+import { ImpostorCards } from './impostor-cards.js';
 import { LeafTextures } from './leaf-textures.js';
 
 // Per instance: two vec4f.
@@ -30,17 +31,7 @@ const INSTANCE_BYTES = 32,
   // An indexed indirect draw: indexCount, instanceCount, firstIndex, baseVertex, firstInstance.
   INDEXED_ARGS = 5,
   INDEXED_ARGS_BYTES = INDEXED_ARGS * U32_BYTES,
-  // A plain indirect draw: four u32.
-  DRAW_ARGS_BYTES = 16,
-  // Mesh vertices: position and normal (f32x3 each), colour (f32x4).
-  MESH_BUFFER = {
-    arrayStride: 40,
-    attributes: [
-      { format: 'float32x3', offset: 0, shaderLocation: 0 },
-      { format: 'float32x3', offset: 12, shaderLocation: 1 },
-      { format: 'float32x4', offset: 24, shaderLocation: 2 },
-    ],
-  },
+  FINALIZE_WORKGROUP = 64,
   INSTANCE_BUFFER = {
     arrayStride: INSTANCE_BYTES,
     attributes: [
@@ -49,54 +40,46 @@ const INSTANCE_BYTES = 32,
     ],
     stepMode: 'instance',
   },
-  // Per card view: right + radius, up + centre height, view direction (three vec4f).
-  CARD_PARAM_BYTES = 48,
-  // Colour attachment on one layer of an impostor atlas.
-  cardTarget = (texture, layer) => ({
-    clearValue: [0, 0, 0, 0],
-    loadOp: 'clear',
-    storeOp: 'store',
-    view: texture.createView({
-      arrayLayerCount: 1,
-      baseArrayLayer: layer,
-      baseMipLevel: 0,
-      dimension: '2d',
-      mipLevelCount: 1,
-    }),
-  }),
-  mipView = (texture, mip) => texture.createView({ baseMipLevel: mip, dimension: '2d-array', mipLevelCount: 1 });
+  // The triangle each vertex starts, for the visibility buffer.
+  TRIANGLE_BUFFER = {
+    arrayStride: U32_BYTES,
+    attributes: [{ format: 'uint32', offset: 0, shaderLocation: 6 }],
+  },
+  // The slot's SlotInfo as constant attributes (stride 0): slot index and fade bands.
+  SLOT_BUFFER = {
+    arrayStride: 0,
+    attributes: [
+      { format: 'uint32', offset: 8, shaderLocation: 7 },
+      { format: 'float32x4', offset: 16, shaderLocation: 8 },
+    ],
+    stepMode: 'instance',
+  },
+  SLOT_BUFFER_INDEX = 3,
+  VISIBILITY_BUFFERS = [MESH_BUFFER, INSTANCE_BUFFER, TRIANGLE_BUFFER, SLOT_BUFFER];
 
 export class PropsPass {
   // Created by the constructor's helpers.
   argsBuffer;
   argsTemplate;
-  bakeBuffer;
-  bakeGroup;
-  bakePipeline;
   capsBuffer;
-  cardAlb;
-  cardMips;
-  cardNrm;
-  cardRanges;
-  cardViews;
-  cardsBaked;
-  bakeLayout;
   instanceBuffer;
   layers;
   slots;
   vegDist;
-  drawArgs;
   finalizeGroup;
   finalizePipeline;
-  mipGroups;
-  mipPipeline;
   paramBuffer;
   scatterGroup;
   scatterLayout;
-  scatterPipeline;
+  scatterPipelines;
   shadowPipeline;
   slotBuffer;
-  startBuffer;
+  casters;
+  drawOrder;
+  shadowArgs;
+  shadowInstances;
+  shadowTemplate;
+  triangleBuffer;
 
   // `sources`: { meshes, flockState, leaves }, the meshes and the buffers and textures other passes own.
   constructor(device, shared, quality, { flockState, leaves, meshes }) {
@@ -111,29 +94,32 @@ export class PropsPass {
     // Also read as storage by the visibility buffer passes.
     this.vertexBuffer = bufferWithData(
       device,
-      merged.v,
+      merged.vertices,
       flags(GPUBufferUsage.VERTEX, GPUBufferUsage.STORAGE),
       'prop-verts',
     );
     this.indexBuffer = bufferWithData(
       device,
-      merged.i,
+      merged.indices,
       flags(GPUBufferUsage.INDEX, GPUBufferUsage.STORAGE),
       'prop-indices',
     );
+    this.triangleBuffer = bufferWithData(device, merged.triangles, GPUBufferUsage.VERTEX, 'prop-triangles');
     this.createSlots(device, merged.ranges, quality);
     this.createScatter(device, shared);
-    this.cardFrames = frames;
     // Shaders that include propVS need the framing of every impostor species.
     this.withCards = (code) => code.replace('/*CARD_FRAMES*/', () => cardConst);
-    this.setupCards(device, shared, merged);
+    this.cards = new ImpostorCards(device, shared, { frames, merged, props: this });
     this.createShadowPipeline(device, shared);
   }
 
   createSlots(device, ranges, quality) {
-    const { instances, layers, slots } = buildLayers(ranges, quality);
+    const { casters, instances, layers, slots } = buildLayers(ranges, quality);
     this.layers = layers;
     this.slots = slots;
+    this.casters = casters;
+    // Near slots first: what they cover is rejected by the depth test before it is shaded.
+    this.drawOrder = slots.toSorted((a, b) => a.lod - b.lod);
     setFades(layers);
     // How far the forest reaches (the terrain fakes a canopy beyond it).
     this.vegDist = Math.max(...layers.filter((layer) => layer.type === 'tree').map((layer) => layer.maxDist));
@@ -158,15 +144,31 @@ export class PropsPass {
       GPUBufferUsage.STORAGE,
       'prop-caps',
     );
-    if (slots.length > MAX_SLOTS) throw new Error(`too many prop slots: ${slots.length} > ${MAX_SLOTS}`);
-    this.slotBuffer = bufferWithData(device, packSlots(slots), GPUBufferUsage.STORAGE, 'prop-slots');
-    // First triangle corner of each slot in the merged draw, then the total.
-    this.startBuffer = buffer(device, (slots.length + 1) * U32_BYTES, GPUBufferUsage.STORAGE, 'prop-slot-starts');
-    this.drawArgs = buffer(
+    this.slotBuffer = bufferWithData(
       device,
-      DRAW_ARGS_BYTES,
-      flags(GPUBufferUsage.STORAGE, GPUBufferUsage.INDIRECT),
-      'prop-draw',
+      packSlots(slots),
+      flags(GPUBufferUsage.STORAGE, GPUBufferUsage.VERTEX),
+      'prop-slots',
+    );
+    this.createShadowLists(device);
+  }
+
+  // The shadow casters: per cascade a list of instances and a set of draws, laid out like the camera's.
+  createShadowLists(device) {
+    this.shadowInstances = buffer(
+      device,
+      CASCADES * this.casters * INSTANCE_BYTES,
+      flags(GPUBufferUsage.STORAGE, GPUBufferUsage.VERTEX),
+      'shadow-instances',
+    );
+    this.shadowTemplate = new Uint32Array(CASCADES * this.argsTemplate.length);
+    for (let cascade = 0; cascade < CASCADES; cascade += 1)
+      this.shadowTemplate.set(this.argsTemplate, cascade * this.argsTemplate.length);
+    this.shadowArgs = buffer(
+      device,
+      this.shadowTemplate.byteLength,
+      flags(GPUBufferUsage.STORAGE, GPUBufferUsage.INDIRECT, GPUBufferUsage.COPY_DST),
+      'shadow-args',
     );
   }
 
@@ -183,27 +185,26 @@ export class PropsPass {
       entry.storage(),
       entry.texture('unfilterable-float', '2d', GPUShaderStage.COMPUTE),
       entry.storage(true),
+      entry.storage(),
+      entry.storage(),
     ]);
     this.setHiZ();
-    this.scatterPipeline = device.createComputePipelineAsync({
-      compute: { entryPoint: 'main', module: shader(device, scatterWGSL, 'scatter') },
-      label: 'scatter',
-      layout: device.createPipelineLayout({ bindGroupLayouts: [shared.frame, this.scatterLayout] }),
-    });
-    const finalizeLayout = bindLayout(device, 'prop-finalize', [
-      entry.storage(),
-      entry.storage(true),
-      entry.storage(true),
-      entry.storage(),
-      entry.storage(),
-    ]);
-    this.finalizeGroup = bindGroup(device, finalizeLayout, [
-      this.argsBuffer,
-      this.capsBuffer,
-      this.slotBuffer,
-      this.startBuffer,
-      this.drawArgs,
-    ]);
+    const module = shader(device, scatterWGSL, 'scatter');
+    // Plants on a lattice, then animals and landmarks (the layers with a count).
+    this.scatterPipelines = ['lattice', 'counted'].map((entryPoint) =>
+      device.createComputePipelineAsync({
+        compute: { entryPoint, module },
+        label: `scatter-${entryPoint}`,
+        layout: device.createPipelineLayout({ bindGroupLayouts: [shared.frame, this.scatterLayout] }),
+      }),
+    );
+    this.createFinalize(device);
+  }
+
+  // Clamps the draws' instance counts after the scatter.
+  createFinalize(device) {
+    const finalizeLayout = bindLayout(device, 'prop-finalize', [entry.storage(), entry.storage(), entry.storage(true)]);
+    this.finalizeGroup = bindGroup(device, finalizeLayout, [this.argsBuffer, this.shadowArgs, this.capsBuffer]);
     this.finalizePipeline = device.createComputePipelineAsync({
       compute: { entryPoint: 'main', module: shader(device, finalizeWGSL, 'prop-finalize') },
       label: 'prop-finalize',
@@ -229,128 +230,6 @@ export class PropsPass {
     });
   }
 
-  // Impostor atlas: CARD_VIEWS orthographic views per species, rendered once,
-  // from the directions of a hemi-octahedral grid (see cardImpostor).
-  setupCards(device, shared, merged) {
-    const layers = CARDS.length * CARD_VIEWS,
-      // Down to 4x4.
-      mips = Math.log2(CARD_SIZE) - 1,
-      texture = (label) =>
-        device.createTexture({
-          format: 'rgba8unorm',
-          label,
-          mipLevelCount: mips,
-          size: [CARD_SIZE, CARD_SIZE, layers],
-          usage: flags(
-            GPUTextureUsage.RENDER_ATTACHMENT,
-            GPUTextureUsage.TEXTURE_BINDING,
-            GPUTextureUsage.STORAGE_BINDING,
-          ),
-        });
-    this.cardAlb = texture('card-albedo');
-    this.cardNrm = texture('card-normal');
-    this.cardViews = [
-      this.cardAlb.createView({ dimension: '2d-array' }),
-      this.cardNrm.createView({ dimension: '2d-array' }),
-    ];
-    this.cardMips = mips;
-    this.cardRanges = CARDS.map(([, name]) => merged.ranges[name]);
-    this.createCardBake(device, shared, layers);
-    this.createCardMips(device);
-    device.queue.writeBuffer(this.bakeBuffer, 0, cardBakeData(this.cardFrames));
-    this.cardsBaked = false;
-  }
-
-  createCardBake(device, shared, layers) {
-    const module = shader(device, this.withCards(cardBakeWGSL), 'card-bake');
-    this.bakeLayout = bindLayout(device, 'card-bake', [entry.uniform(true, GPUShaderStage.VERTEX)]);
-    this.bakeBuffer = buffer(
-      device,
-      PARAM_STRIDE * layers,
-      flags(GPUBufferUsage.UNIFORM, GPUBufferUsage.COPY_DST),
-      'card-bake',
-    );
-    this.bakeGroup = bindGroup(device, this.bakeLayout, [{ buffer: this.bakeBuffer, size: CARD_PARAM_BYTES }]);
-    this.bakePipeline = device.createRenderPipelineAsync({
-      depthStencil: { depthCompare: 'less', depthWriteEnabled: true, format: DEPTH },
-      fragment: { entryPoint: 'fs', module, targets: [{ format: 'rgba8unorm' }, { format: 'rgba8unorm' }] },
-      label: 'card-bake',
-      layout: device.createPipelineLayout({ bindGroupLayouts: [shared.frame, this.bakeLayout, this.leafLayout] }),
-      primitive: { cullMode: 'none', topology: 'triangle-list' },
-      vertex: { buffers: [MESH_BUFFER], entryPoint: 'vs', module },
-    });
-  }
-
-  createCardMips(device) {
-    const mipLayout = bindLayout(device, 'card-mip', [
-      entry.texture('float', '2d-array', GPUShaderStage.COMPUTE),
-      entry.texture('float', '2d-array', GPUShaderStage.COMPUTE),
-      entry.storageTexture('rgba8unorm', '2d-array'),
-      entry.storageTexture('rgba8unorm', '2d-array'),
-    ]);
-    this.mipPipeline = device.createComputePipelineAsync({
-      compute: { entryPoint: 'main', module: shader(device, cardMipWGSL, 'card-mip') },
-      label: 'card-mip',
-      layout: device.createPipelineLayout({ bindGroupLayouts: [mipLayout] }),
-    });
-    this.mipGroups = [];
-    for (let m = 1; m < this.cardMips; m += 1)
-      this.mipGroups.push(
-        bindGroup(device, mipLayout, [
-          mipView(this.cardAlb, m - 1),
-          mipView(this.cardNrm, m - 1),
-          mipView(this.cardAlb, m),
-          mipView(this.cardNrm, m),
-        ]),
-      );
-  }
-
-  bakeCards(encoder, frameGroup) {
-    if (this.cardsBaked) return;
-    this.cardsBaked = true;
-    const depth = this.device.createTexture({
-      format: DEPTH,
-      size: [CARD_SIZE, CARD_SIZE],
-      usage: GPUTextureUsage.RENDER_ATTACHMENT,
-    });
-    for (const [sp, range] of this.cardRanges.entries())
-      for (let k = 0; k < CARD_VIEWS; k += 1) this.bakeCard(encoder, { depth, frameGroup }, sp * CARD_VIEWS + k, range);
-    this.bakeCardMips(encoder);
-  }
-
-  // Renders one (species, view) layer of the impostor atlas.
-  bakeCard(encoder, { depth, frameGroup }, layer, range) {
-    const pass = encoder.beginRenderPass({
-      colorAttachments: [cardTarget(this.cardAlb, layer), cardTarget(this.cardNrm, layer)],
-      depthStencilAttachment: {
-        depthClearValue: 1,
-        depthLoadOp: 'clear',
-        depthStoreOp: 'discard',
-        view: depth.createView(),
-      },
-      label: 'card-bake',
-    });
-    pass.setPipeline(this.bakePipeline);
-    pass.setBindGroup(0, frameGroup);
-    pass.setBindGroup(1, this.bakeGroup, [layer * PARAM_STRIDE]);
-    pass.setBindGroup(2, this.leafGroup);
-    pass.setVertexBuffer(0, this.vertexBuffer);
-    pass.setIndexBuffer(this.indexBuffer, 'uint32');
-    pass.drawIndexed(range.indexCount, 1, range.firstIndex, range.baseVertex, 0);
-    pass.end();
-  }
-
-  bakeCardMips(encoder) {
-    const pass = encoder.beginComputePass({ label: 'card-mips' });
-    pass.setPipeline(this.mipPipeline);
-    for (const [index, group] of this.mipGroups.entries()) {
-      const size = CARD_SIZE / 2 ** (index + 1);
-      pass.setBindGroup(0, group);
-      pass.dispatchWorkgroups(Math.ceil(size / WORKGROUP), Math.ceil(size / WORKGROUP), CARDS.length * CARD_VIEWS);
-    }
-    pass.end();
-  }
-
   // Depth pyramid from the previous frame for occlusion culling (none yet: a 1x1 placeholder).
   setHiZ(view) {
     this.scatterGroup = bindGroup(
@@ -365,6 +244,8 @@ export class PropsPass {
             .createTexture({ format: 'r32float', size: [1, 1], usage: GPUTextureUsage.TEXTURE_BINDING })
             .createView(),
         this.flockState,
+        this.shadowInstances,
+        this.shadowArgs,
       ],
       'scatter',
     );
@@ -375,21 +256,23 @@ export class PropsPass {
   scatter(encoder, frameGroup, frame) {
     const run = this.resetDueLayers(frame),
       pass = encoder.beginComputePass({ label: 'scatter' });
-    pass.setPipeline(this.scatterPipeline);
     pass.setBindGroup(0, frameGroup);
     for (const layer of run) {
+      pass.setPipeline(this.scatterPipelines[Number(Boolean(layer.count))]);
       pass.setBindGroup(1, this.scatterGroup, [this.layers.indexOf(layer) * PARAM_STRIDE]);
       pass.dispatchWorkgroups(layer.groups[0], layer.groups[1]);
     }
     pass.setPipeline(this.finalizePipeline);
     pass.setBindGroup(0, this.finalizeGroup);
-    pass.dispatchWorkgroups(1);
+    pass.dispatchWorkgroups(Math.ceil(this.slots.length / FINALIZE_WORKGROUP));
     pass.end();
   }
 
   // The layers that re-scatter this frame, with their draw arguments reset.
   resetDueLayers(frame) {
     const run = this.layers.filter((layer) => !layer.every || frame === 0 || frame % layer.every === layer.phase);
+    // Only layers that scatter every frame cast shadows, so the cascades' lists always start over.
+    this.device.queue.writeBuffer(this.shadowArgs, 0, this.shadowTemplate);
     for (const layer of run) {
       const first = layer.slots[0].index,
         end = layer.slots.at(-1).index + 1;
@@ -404,12 +287,14 @@ export class PropsPass {
     return run;
   }
 
-  drawSlots(pass, filter) {
+  // Everything the camera can see, near to far, with the attributes in VISIBILITY_BUFFERS.
+  drawVisible(pass) {
     pass.setVertexBuffer(0, this.vertexBuffer);
+    pass.setVertexBuffer(2, this.triangleBuffer);
     pass.setIndexBuffer(this.indexBuffer, 'uint32');
-    const drawn = this.slots.filter((slot) => !filter || filter(slot));
-    for (const s of drawn) {
+    for (const s of this.drawOrder) {
       pass.setVertexBuffer(1, this.instanceBuffer, s.base * INSTANCE_BYTES, s.cap * INSTANCE_BYTES);
+      pass.setVertexBuffer(SLOT_BUFFER_INDEX, this.slotBuffer, s.index * SLOT_BYTES, SLOT_BYTES);
       pass.drawIndexedIndirect(this.argsBuffer, s.index * INDEXED_ARGS_BYTES);
     }
   }
@@ -417,12 +302,11 @@ export class PropsPass {
   // Everything the visibility buffer passes read (binding order of propData).
   get visibilityResources() {
     return [
-      ...this.cardViews,
+      ...this.cards.views,
       this.vertexBuffer,
       this.indexBuffer,
       this.instanceBuffer,
       this.slotBuffer,
-      this.startBuffer,
       ...this.leaves.resources,
     ];
   }
@@ -432,6 +316,16 @@ export class PropsPass {
     pass.setBindGroup(0, frameGroup);
     pass.setBindGroup(1, cascadeGroup);
     pass.setBindGroup(2, this.leafGroup);
-    this.drawSlots(pass, (s) => castsShadow(s, cascade));
+    pass.setVertexBuffer(0, this.vertexBuffer);
+    pass.setIndexBuffer(this.indexBuffer, 'uint32');
+    const casters = this.slots.filter((slot) => isCaster(slot, cascade));
+    for (const s of casters) {
+      const first = cascade * this.casters + s.shadowBase,
+        draw = cascade * this.slots.length + s.index;
+      pass.setVertexBuffer(1, this.shadowInstances, first * INSTANCE_BYTES, s.cap * INSTANCE_BYTES);
+      pass.drawIndexedIndirect(this.shadowArgs, draw * INDEXED_ARGS_BYTES);
+    }
   }
 }
+
+export { VISIBILITY_BUFFERS };

@@ -1,4 +1,4 @@
-// Props through a visibility buffer: one draw rasterizes every prop slot into
+// Props through a visibility buffer: indexed draws rasterize every prop slot into
 // an ID target (slot and instance, triangle) plus depth; a fullscreen resolve
 // then shades each covered pixel exactly once. Dense, many-layered jungle no
 // longer pays for shading the leaves that end up hidden.
@@ -6,9 +6,10 @@ import { DEPTH, HDR, depthState } from './layouts.js';
 import { EMPTY, ID_FORMAT, resolveWGSL, visibilityWGSL } from '../shaders/props-visibility.js';
 import { bindGroup, bindLayout, entry, flags, shader } from '../core/gpu.js';
 import { LeafTextures } from './leaf-textures.js';
+import { VISIBILITY_BUFFERS } from './props-pass.js';
 
 // Storage buffers in the prop data group, after the two card texture arrays.
-const DATA_BUFFERS = 5,
+const DATA_BUFFERS = 4,
   FULLSCREEN_VERTICES = 3,
   // Bind group slots shared by the raster and resolve pipelines.
   GROUP = { data: 2, frame: 0, ids: 3, shadow: 1 },
@@ -44,7 +45,7 @@ export class PropsVisibility {
       label: 'prop-visibility',
       layout: device.createPipelineLayout({ bindGroupLayouts: [shared.frame, shared.shadow, dataLayout] }),
       primitive,
-      vertex: { entryPoint: 'vs', module: raster },
+      vertex: { buffers: VISIBILITY_BUFFERS, entryPoint: 'vs', module: raster },
     });
     this.resolvePipeline = device.createRenderPipelineAsync({
       // Depth is already final: the resolve neither tests nor writes it.
@@ -89,7 +90,7 @@ export class PropsVisibility {
       pass.setBindGroup(GROUP.frame, groups.frame);
       pass.setBindGroup(GROUP.shadow, groups.shadow);
       pass.setBindGroup(GROUP.data, this.dataGroup);
-      pass.drawIndirect(this.props.drawArgs, 0);
+      this.props.drawVisible(pass);
     }
     pass.end();
   }

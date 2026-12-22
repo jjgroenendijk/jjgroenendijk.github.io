@@ -29,6 +29,25 @@ const CYCLE = 2048,
   lerp = (a, b, t) => a + (b - a) * t,
   // Bilinear blend of four corners [x0y0, x1y0, x0y1, x1y1] with the x and y fade weights.
   mix4 = ([a, b, c, d], ux, uy) => a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy,
+  // Smoothstep's cubic.
+  smooth = (t) => t * t * (3 - 2 * t),
+  // Random value of an integer 3D lattice point, 0..1 (the WGSL side reads these from a texture).
+  valueHash = (x, y, z) =>
+    // eslint-disable-next-line no-bitwise -- mixes the coordinates as an integer hash
+    hashu((Math.imul(x, 73_856_093) ^ Math.imul(y, 19_349_663) ^ Math.imul(z, 83_492_791)) >>> 0) / 4_294_967_296,
+  // Non-periodic 3D value noise, 0..1.
+  valueNoise3 = (px, py, pz) => {
+    const [ix, fx] = cell(px),
+      [iy, fy] = cell(py),
+      [iz, fz] = cell(pz),
+      layer = (z) =>
+        mix4(
+          [valueHash(ix, iy, z), valueHash(ix + 1, iy, z), valueHash(ix, iy + 1, z), valueHash(ix + 1, iy + 1, z)],
+          smooth(fx),
+          smooth(fy),
+        );
+    return lerp(layer(iz), layer(iz + 1), smooth(fz));
+  },
   wrapi = (a, p) => ((a % p) + p) % p,
   gradVec = (ix, iy, per, seed) => {
     // eslint-disable-next-line no-bitwise -- integer hash must match the WGSL twin bit for bit
@@ -91,4 +110,4 @@ const CYCLE = 2048,
     return s;
   };
 
-export { CYCLE, WORLD_PERIOD as W, fbm, gnoise, gnoiseD, hashu, wrapi };
+export { CYCLE, WORLD_PERIOD as W, fbm, gnoise, gnoiseD, hashu, valueHash, valueNoise3, wrapi };

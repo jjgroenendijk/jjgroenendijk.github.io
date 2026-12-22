@@ -4,11 +4,11 @@ import { frustumPlanes, mat4, vec3 } from '../core/math.js';
 import { DEPTH } from './layouts.js';
 import { W } from '../world/noise.js';
 
-// Per cascade: far split (m), the shadow cache's maximum age in frames, and the terrain clipmap levels drawn into it.
+// Per cascade: far split (m), how often and on which frame its map is redrawn, and the terrain clipmap levels drawn into it.
 const CASCADE = [
-    { far: 16, maxAge: 1, terrainLevels: 3 },
-    { far: 60, maxAge: 2, terrainLevels: 5 },
-    { far: 280, maxAge: 8, terrainLevels: 5 },
+    { every: 2, far: 16, terrainLevels: 3, turn: 0 },
+    { every: 4, far: 60, terrainLevels: 5, turn: 1 },
+    { every: 8, far: 280, terrainLevels: 5, turn: 3 },
   ],
   // How far towards the light casters are captured.
   CASTER_RANGE = 700,
@@ -58,7 +58,7 @@ export class ShadowPass {
   active;
   rendered = [];
 
-  constructor(device, shared, size, cloudMapView) {
+  constructor(device, shared, size) {
     this.device = device;
     this.size = size;
     this.texture = device.createTexture({
@@ -78,14 +78,14 @@ export class ShadowPass {
     this.sampleGroup = bindGroup(
       device,
       shared.shadow,
-      [this.arrayView, shared.compare, shared.linear, cloudMapView],
+      [this.arrayView, shared.compare, shared.linear],
       'shadow-sample',
     );
     this.matrices = Array.from({ length: CASCADE.length }, () => mat4.identity());
   }
 
-  // Cached cascades: a cascade is re-rendered when it is older than its
-  // maximum age or the view / light moved noticeably; otherwise last render's
+  // Cached cascades: a cascade is re-rendered on its turn, once every `every`
+  // frames (never two on the same frame), or when the view / light moved noticeably; otherwise last render's
   // map is reused with its matrix shifted by the camera's movement.
   plan(camera, toLight, frame) {
     return CASCADE.map((cascade, c) => {
@@ -93,7 +93,7 @@ export class ShadowPass {
       return (
         !r ||
         frame === 0 ||
-        frame - r.frame >= cascade.maxAge ||
+        frame % cascade.every === cascade.turn ||
         vec3.dot(toLight, r.light) < REDRAW_LIGHT_COS ||
         vec3.dot(camera.fwd, r.fwd) < REDRAW_FWD_COS ||
         vec3.length(wrapped(vec3.sub(camera.pos, r.pos))) > r.radius * MOVE_FRACTION
@@ -106,14 +106,14 @@ export class ShadowPass {
     const basis = lightBasis(light);
     this.active = this.plan(camera, basis.toLight, frame);
     for (const [c, isActive] of this.active.entries()) {
-      if (isActive) this.fit(c, camera, basis, frame);
+      if (isActive) this.fit(c, camera, basis);
       else this.reuse(c, camera);
       this.device.queue.writeBuffer(this.buffers[c], 0, this.matrices[c]);
     }
   }
 
   // Fits cascade `c` to its view slice and records what it was rendered with.
-  fit(c, camera, basis, frame) {
+  fit(c, camera, basis) {
     const { center, radius } = sliceSphere([FIRST_NEAR, ...SPLITS][c], SPLITS[c], camera),
       eye = vec3.add(
         vec3.sub(snapToTexels(center, radius, this.size, basis), camera.pos),
@@ -126,7 +126,6 @@ export class ShadowPass {
       );
     this.matrices[c] = mat4.multiply(proj, view);
     this.rendered[c] = {
-      frame,
       fwd: [...camera.fwd],
       light: basis.toLight,
       matrix: this.matrices[c],

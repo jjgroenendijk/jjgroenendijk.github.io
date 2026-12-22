@@ -8,11 +8,11 @@ const GRID_M = 96,
   // Vertices per level side.
   SIDE = GRID_M * 2 + 1,
   // Each level is split into TILES x TILES clusters for culling.
-  TILES = 4,
+  TILES = 8,
   TILE = (GRID_M * 2) / TILES,
   VEC4_BYTES = 16,
   // Cache layers: one per level with (height, normal x, normal z, horizon shadow),
-  // then one per level with the ground's shape (horizon occlusion, curvature).
+  // then one per level with the ground's shape and cover (horizon occlusion, curvature, packed region and forest).
   CACHE_LAYERS = LEVELS * 2,
   // The clipmap cache is addressed toroidally: a world lattice point keeps its
   // texel while its level moves, so a move only re-bakes the rows and columns
@@ -27,7 +27,13 @@ fn cacheTexel(lvl: u32, g: vec2i) -> vec2i {
 }
 fn cacheFetch(lvl: u32, g: vec2i) -> vec4f { return textureLoad(cacheTex, cacheTexel(lvl, g), lvl, 0); }
 // x: sky visibility (horizon based occlusion), y: curvature (1/m, > 0 in hollows)
-fn cacheShape(lvl: u32, g: vec2i) -> vec2f { return textureLoad(cacheTex, cacheTexel(lvl, g), lvl + ${LEVELS}u, 0).xy; }
+// z: region (dry, volcanic), w: forest density and canopy lumps, two 12 bit values each
+struct Shape { sky: vec2f, region: vec2f, forest: vec2f };
+fn unpack12(x: f32) -> vec2f { return vec2f(floor(x / 4096.0), x % 4096.0) / 4095.0; }
+fn cacheShape(lvl: u32, g: vec2i) -> Shape {
+  let s = textureLoad(cacheTex, cacheTexel(lvl, g), lvl + ${LEVELS}u, 0);
+  return Shape(s.xy, unpack12(s.z), unpack12(s.w));
+}
 
 // Terrain height as drawn: bilinear lookup in the finest clipmap level that
 // covers the point (used to place distant instances without any noise).
@@ -35,7 +41,8 @@ fn cacheHeight(p: vec2f) -> f32 {
   for (var l = 0u; l < ${LEVELS}u; l++) {
     let Lv = F.levels[l];
     let g = (p - Lv.xy) / Lv.z;
-    if (any(abs(g) > vec2f(${GRID_M - 1}.0))) { continue; }
+    // the outermost level reaches further than anything is placed
+    if (l < ${LEVELS - 1}u && any(abs(g) > vec2f(${GRID_M - 1}.0))) { continue; }
     let i = vec2i(floor(g)); let f = g - floor(g);
     let h00 = cacheFetch(l, i).x;
     let h10 = cacheFetch(l, i + vec2i(1, 0)).x;
@@ -43,33 +50,22 @@ fn cacheHeight(p: vec2f) -> f32 {
     let h11 = cacheFetch(l, i + vec2i(1, 1)).x;
     return mix(mix(h00, h10, f.x), mix(h01, h11, f.x), f.y);
   }
-  return terrainHeight(p);
+  return 0.0;
 }
 `,
   // Compute: bake heights, normals and far horizon shadows into a clipmap texture
-  // array. Only texels that are new to a level's window are computed, plus a band
-  // of rows per frame that is refreshed so horizon shadows follow the sun.
-  BAKE_BYTES = (LEVELS + 1) * VEC4_BYTES,
+  // array. Each dispatch covers one rectangle of a level: the rows or columns that
+  // scrolled into its window, or a band refreshed so horizon shadows follow the sun.
+  BAKE_BYTES = 2 * VEC4_BYTES,
+  BAKE_WORKGROUP = 64,
   terrainCacheWGSL = /* wgsl */ `${frameStruct}${commonLibrary}
 @group(0) @binding(1) var cacheOut: texture_storage_2d_array<rgba32float, write>;
 struct Bake {
-  prev: array<vec4f, ${LEVELS}>, // xy previous level centre, z mode (0 keep, 1 new texels, 2 everything)
-  band: vec4f,                   // refresh: x level, rows [y, z)
+  rect: vec4u,  // first column and row, columns, rows
+  level: u32,
+  fresh: u32,   // 1: new texels, 0: only the sun-dependent shadow changed
 };
 @group(0) @binding(6) var<uniform> B: Bake;
-
-// texels the level's window did not cover before (or all, after a reset)
-fn isNew(lvl: u32, g: vec2f) -> bool {
-  let pv = B.prev[lvl];
-  if (pv.z > 1.5) { return true; }
-  if (pv.z < 0.5) { return false; }
-  let old = round((F.levels[lvl].xy - pv.xy) / F.levels[lvl].z) + g; // the same point in the previous window
-  return any(abs(old) > vec2f(${GRID_M}.0));
-}
-// rows whose sun-dependent shadow is refreshed this frame
-fn inBand(lvl: u32, row: u32) -> bool {
-  return u32(B.band.x) == lvl && f32(row) >= B.band.y && f32(row) < B.band.z;
-}
 
 fn horizonShadow(p: vec2f, h: f32, spacing: f32) -> f32 {
   let L = F.lightDir.xyz;
@@ -114,13 +110,13 @@ fn curvature(p: vec2f, h: f32, spacing: f32) -> f32 {
   return (s - 4.0 * h) / (r * r);
 }
 
-@compute @workgroup_size(8, 8, 1)
+fn pack12(v: vec2f) -> f32 { let k = round(clamp(v, vec2f(0.0), vec2f(1.0)) * 4095.0); return k.x * 4096.0 + k.y; }
+
+@compute @workgroup_size(${BAKE_WORKGROUP})
 fn main(@builtin(global_invocation_id) gid: vec3u) {
-  let lvl = gid.z;
-  if (gid.x > ${GRID_M * 2}u || gid.y > ${GRID_M * 2}u) { return; }
-  let g = vec2f(f32(gid.x), f32(gid.y)) - ${GRID_M}.0;
-  let fresh = isNew(lvl, g);
-  if (!fresh && !inBand(lvl, gid.y)) { return; }
+  if (gid.x >= B.rect.z * B.rect.w) { return; }
+  let lvl = B.level;
+  let g = vec2f(B.rect.xy + vec2u(gid.x % B.rect.z, gid.x / B.rect.z)) - ${GRID_M}.0;
   let Lv = F.levels[lvl];
   let p = Lv.xy + g * Lv.z;
   let h = terrainHeight(p);
@@ -134,9 +130,11 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   let G = vec2i(round(Lv.xy / Lv.z)) + vec2i(g);
   let texel = ((G % ${SIDE}) + ${SIDE}) % ${SIDE};
   textureStore(cacheOut, texel, i32(lvl), vec4f(h, n.x, n.z, sh));
-  // the shape does not depend on the sun: only new texels need it
-  if (fresh) {
-    textureStore(cacheOut, texel, i32(lvl + ${LEVELS}u), vec4f(horizonOcclusion(p, h, Lv.z), curvature(p, h, Lv.z), 0.0, 0.0));
+  // shape and cover do not depend on the sun: only new texels need them
+  if (B.fresh == 1u) {
+    let lump = 0.5 + 0.5 * gnoise(p * (1024.0 / W), 1024, 191u);
+    textureStore(cacheOut, texel, i32(lvl + ${LEVELS}u), vec4f(horizonOcclusion(p, h, Lv.z), curvature(p, h, Lv.z),
+      pack12(region(p)), pack12(vec2f(forestDensity(p), lump))));
   }
 }
 `,
@@ -168,7 +166,8 @@ fn terrainVertex(g: vec2f, lvl: u32) -> TV {
   let t0 = cacheFetch(lvl, vec2i(g));
   let t1 = cacheFetch(lvl, vec2i(g - odd));
   let tt = mix(t0, t1, morph);
-  let shape = mix(cacheShape(lvl, vec2i(g)), cacheShape(lvl, vec2i(g - odd)), morph);
+  let s0 = cacheShape(lvl, vec2i(g));
+  let s1 = cacheShape(lvl, vec2i(g - odd));
   let gm = g - odd * morph;
   let xz = Lv.xy + gm * Lv.z;
   var h = tt.x;
@@ -176,18 +175,17 @@ fn terrainVertex(g: vec2f, lvl: u32) -> TV {
   let n = vec3f(nxz.x, sqrt(max(1.0 - dot(nxz, nxz), 0.0)), nxz.y);
   var rel = vec3f(xz.x - F.camPos.x, h - F.camPos.y, xz.y - F.camPos.z);
   let dist = length(rel.xz);
-  let rg = region(xz);
-  let forest = smoothstep(-0.28, 0.05, fbm(xz, 64, 3, 97u)) * (1.0 - 0.75 * rg.x) * smoothstep(3.5, 9.0, h);
+  let cover = mix(s0.forest, s1.forest, morph);
+  let forest = cover.x * smoothstep(3.5, 9.0, h);
   // beyond the scattered trees the forest becomes a raised, lumpy canopy shell
   let shell = smoothstep(F.fx.z * 0.54, F.fx.z * 1.03, dist);
-  let lump = 0.75 + 0.5 * gnoise(xz * (1024.0 / W), 1024, 191u);
-  rel.y += shell * forest * 17.0 * lump;
+  rel.y += shell * forest * 17.0 * (0.25 + cover.y);
   var o: TV;
   o.rel = rel;
   o.n = n;
   o.misc = vec4f(select(1.0, tt.w, lvl >= 2u), shell, forest, 0.0);
-  o.region = rg;
-  o.shape = shape;
+  o.region = mix(s0.region, s1.region, morph);
+  o.shape = mix(s0.sky, s1.sky, morph);
   return o;
 }
 `,
@@ -205,6 +203,8 @@ fn pickTwo(w: array<f32, ${GROUND_COUNT}>) -> Pick {
   let s = max(w[a] + w[b], 1e-5);
   return Pick(a, b, w[a] / s, w[b] / s);
 }
+// crowns of the far forest: bumps of about 8 m
+fn crowns(q: vec2f) -> f32 { return noise4(q).x + 0.5 * noise4(q * 2.0).y; }
 fn isRocky(m: u32) -> bool { return m == G_ROCK || m == G_BASALT; }
 `,
   terrainWGSL = /* wgsl */ `${frameStruct}${commonLibrary}${shadowLibrary}${terrainVS}${shoreLibrary}${groundSampleLibrary}${groundShadingLibrary}${groundChoice}
@@ -236,16 +236,16 @@ fn isRocky(m: u32) -> bool { return m == G_ROCK || m == G_BASALT; }
   var crownShade = 1.0;
   if (crownW > 0.01) {
     let cq = pw.xz * (2048.0 / W);
-    let c0 = gnoise(cq, 2048, 231u) + 0.5 * gnoise(cq * 2.0, 4096, 233u);
-    let cx = gnoise(cq + vec2f(0.12, 0.0), 2048, 231u) + 0.5 * gnoise(cq * 2.0 + vec2f(0.24, 0.0), 4096, 233u);
-    let cz = gnoise(cq + vec2f(0.0, 0.12), 2048, 231u) + 0.5 * gnoise(cq * 2.0 + vec2f(0.0, 0.24), 4096, 233u);
+    let c0 = crowns(cq);
+    let cx = crowns(cq + vec2f(0.12, 0.0));
+    let cz = crowns(cq + vec2f(0.0, 0.12));
     n = normalize(n - vec3f(cx - c0, 0.0, cz - c0) * 9.0 * crownW);
     crownShade = mix(1.0, 0.45 + 0.9 * smoothstep(-0.4, 0.5, c0), crownW);
   }
   // low-frequency variation: metres (mn), tens of metres (big), half a kilometre (macroV)
-  let mn = fbm(pw.xz, 2048, 2, 211u);
-  let big = fbm(pw.xz, 256, 3, 213u);
-  let macroV = fbm(pw.xz, 32, 3, 215u);
+  let mn = fbmTile(pw.xz, 2048.0, 2);
+  let big = fbmTile(pw.xz, 256.0, 3);
+  let macroV = textureSampleLevel(worldMap, noiseSmp, pw.xz / W, 0.0).y;
 
   let beachH = 2.2 + mn * 1.2 + big * 0.8;
   let swash = swashAt(pw.xz, h);
@@ -281,7 +281,7 @@ fn isRocky(m: u32) -> bool { return m == G_ROCK || m == G_BASALT; }
   let pick = pickTwo(w);
 
   // ---- sample the two materials and blend them by height
-  let k = sat(gnoise(pw.xz * (1024.0 / W), 1024, 219u) * 0.7 + 0.5); // tile variant index
+  let k = sat(noise4(pw.xz * (1024.0 / W)).w * 0.7 + 0.5); // tile variant index
   let s0 = groundSurface(pick.m0, pw, n, dpx, dpy, k, isRocky(pick.m0) && n.y < 0.85);
   var g = s0;
   if (pick.w1 > 0.01) {
@@ -300,7 +300,7 @@ fn isRocky(m: u32) -> bool { return m == G_ROCK || m == G_BASALT; }
     alb = mix(alb, alb * vec3f(0.65, 0.6, 0.55), reefMask(pw.xz) * 0.6);
   }
   // far forest: the raised canopy shell
-  let canopy = mix(vec3f(0.035, 0.09, 0.025), vec3f(0.09, 0.16, 0.04), sat(gnoise(pw.xz * (2048.0 / W), 2048, 217u) * 1.6 + 0.5));
+  let canopy = mix(vec3f(0.035, 0.09, 0.025), vec3f(0.09, 0.16, 0.04), sat(noise4(pw.xz * (2048.0 / W)).z * 1.6 + 0.5));
   let canopyW = sat(shell * forest * 1.2) * landW;
   alb = mix(alb, canopy, canopyW);
   var rough = mix(g.rough, 0.8, canopyW);
@@ -333,7 +333,7 @@ fn isRocky(m: u32) -> bool { return m == G_ROCK || m == G_BASALT; }
     let fres = 0.02 + 0.98 * pow(1.0 - max(dot(nf, V), 0.0), 5.0);
     col = mix(col, col * vec3f(0.75, 0.88, 0.9), swash.sheet * 0.5);
     col += (skyBase(reflect(-V, nf)) * fres + lightAt(pw) * ggx(nf, V, L, 0.08) * sh) * swash.sheet * 0.8;
-    let foam = swash.edge * smoothstep(0.35, 0.65, gnoise(pw.xz * (16384.0 / W) * 2.0, 32768, 331u) + 0.5);
+    let foam = swash.edge * smoothstep(0.35, 0.65, noise4(pw.xz * (16384.0 / W) * 2.0).y + 0.5);
     col = mix(col, (lightAt(pw) * max(L.y, 0.0) * sh + ambientAt(vec3f(0.0, 1.0, 0.0), pw)) * 0.8, foam * 0.8);
   }
   // canopy translucency glow at grazing light (far forest)
@@ -352,30 +352,28 @@ struct Cascade { vp: mat4x4f };
 }
 `,
   // Cluster culling: one workgroup per terrain tile finds the tile's exact height
-  // range in the cache and tests the box against the frustum and last frame's
-  // depth pyramid. Visible tiles append their indices (made absolute: the level
-  // is folded into the vertex index) to one compact list, so the whole terrain,
-  // and the water on the same grid, is a single indexed indirect draw.
+  // range in the cache and tests its box against the frustum and last frame's
+  // depth pyramid; the sea on the same grid is tested as its own, flat box, and
+  // only over tiles that reach below the waves. Visible tiles append their indices
+  // (made absolute: the level is folded into the vertex index) to the land's and
+  // the sea's compact list, so each is a single indexed indirect draw.
   terrainCullWGSL = /* wgsl */ `${frameStruct}${commonLibrary}${hizLibrary}${cacheLibrary}
 struct Cluster { first: u32, count: u32, level: u32, tile: u32 };
 @group(1) @binding(0) var<storage, read> clusters: array<Cluster>;
-@group(1) @binding(1) var<storage, read_write> args: array<atomic<u32>>; // indexed indirect args, cleared each frame
+@group(1) @binding(1) var<storage, read_write> args: array<atomic<u32>>; // indexed indirect args: land, sea; cleared each frame
 @group(1) @binding(2) var hiz: texture_2d<f32>;
 @group(1) @binding(3) var<storage, read> gridIdx: array<u32>;
-@group(1) @binding(4) var<storage, read_write> drawIdx: array<u32>;
+@group(1) @binding(4) var<storage, read_write> drawIdx: array<u32>;      // first half land, second half sea
 var<workgroup> lo: array<f32, 64>;
 var<workgroup> hi: array<f32, 64>;
-var<workgroup> dst: u32;
+var<workgroup> dst: vec2u;
 const T: u32 = ${TILE}u;
 const HIDDEN: u32 = 0xffffffffu;
+// highest wave crest and deepest trough, and how far waves move sideways (m)
+const SWELL: f32 = 3.0;
+const DRIFT: f32 = 2.0;
 
-fn tileVisible(cl: Cluster, t0: vec2u, hmin: f32, hmax: f32) -> bool {
-  let Lv = F.levels[cl.level];
-  // waves (the water uses the same tiles) and the raised canopy shell
-  let y0 = min(hmin, -3.0) - 1.0;
-  let y1 = max(hmax, 3.0) + 23.0;
-  let x0 = Lv.xy + (vec2f(t0) - ${GRID_M}.0) * Lv.z - F.camPos.xz;
-  let x1 = x0 + f32(T) * Lv.z;
+fn boxVisible(x0: vec2f, x1: vec2f, y0: f32, y1: f32) -> bool {
   let c = vec3f((x0.x + x1.x) * 0.5, (y0 + y1) * 0.5 - F.camPos.y, (x0.y + x1.y) * 0.5);
   let e = vec3f((x1.x - x0.x) * 0.5, (y1 - y0) * 0.5, (x1.y - x0.y) * 0.5);
   for (var i = 0; i < 6; i++) {
@@ -402,21 +400,35 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) li: u
     if (li < s) { lo[li] = min(lo[li], lo[li + s]); hi[li] = max(hi[li], hi[li + s]); }
   }
   if (li == 0u) {
-    dst = HIDDEN;
-    if (cl.count > 0u && tileVisible(cl, t0, lo[0], hi[0])) {
-      dst = atomicAdd(&args[0], cl.count);
+    dst = vec2u(HIDDEN);
+    let Lv = F.levels[cl.level];
+    let x0 = Lv.xy + (vec2f(t0) - ${GRID_M}.0) * Lv.z - F.camPos.xz;
+    let x1 = x0 + f32(T) * Lv.z;
+    // the raised canopy shell stands on far, dry tiles only (see terrainVertex)
+    let shell = length(max(abs(x0), abs(x1))) > F.fx.z * 0.54 && hi[0] > 3.5;
+    if (boxVisible(x0, x1, lo[0] - 1.0, hi[0] + select(1.0, 23.0, shell))) {
+      dst.x = atomicAdd(&args[0], cl.count);
       atomicStore(&args[1], 1u);
+    }
+    if (lo[0] < SWELL && boxVisible(x0 - DRIFT, x1 + DRIFT, -SWELL, SWELL)) {
+      dst.y = arrayLength(&drawIdx) / 2u + atomicAdd(&args[5], cl.count);
+      atomicStore(&args[6], 1u);
     }
   }
   let base = workgroupUniformLoad(&dst);
-  if (base == HIDDEN) { return; }
+  if (all(base == vec2u(HIDDEN))) { return; }
   let vbase = cl.level * ${SIDE * SIDE}u;
-  for (var i = li; i < cl.count; i += 64u) { drawIdx[base + i] = gridIdx[cl.first + i] + vbase; }
+  for (var i = li; i < cl.count; i += 64u) {
+    let v = gridIdx[cl.first + i] + vbase;
+    if (base.x != HIDDEN) { drawIdx[base.x + i] = v; }
+    if (base.y != HIDDEN) { drawIdx[base.y + i] = v; }
+  }
 }
 `;
 
 export {
   BAKE_BYTES,
+  BAKE_WORKGROUP,
   CACHE_LAYERS,
   GRID_M,
   SIDE,

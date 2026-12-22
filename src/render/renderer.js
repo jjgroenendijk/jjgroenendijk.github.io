@@ -1,21 +1,23 @@
 // Frame orchestration: owns every pass and records one command buffer per frame.
 //
 //   bake terrain cache (new texels only) -> sky lighting (when the sky changed)
-//   -> caustics -> cloud shadow map -> (bake impostor cards, once)
+//   -> caustics -> (bake impostor cards, once)
 //   -> flocking fish and birds -> scatter props + cull terrain tiles (frustum + last frame's Hi-Z)
 //   -> shadow cascades (cached) -> clouds -> prop visibility buffer (IDs + depth)
 //   -> opaque (resolve props, terrain, sky)
 //   -> Hi-Z depth pyramid -> half-res reflections -> water + particles
 //   -> volumetric light -> TAA -> bloom -> composite
 import { SPLITS, ShadowPass } from './shadow-pass.js';
+import { at, bindGroup } from '../core/gpu.js';
 import { frustumPlanes, halton, mat4, vec3 } from '../core/math.js';
 import { CausticsPass } from './caustics-pass.js';
-import { CloudMapPass } from './cloud-map-pass.js';
 import { FlockPass } from './flock-pass.js';
 import { FrameUniforms } from './frame-uniforms.js';
 import { GroundMaterials } from './ground-materials.js';
 import { HiZPass } from './hiz-pass.js';
 import { LeafTextures } from './leaf-textures.js';
+import { NOISE_BINDING } from '../shaders/common.js';
+import { NoiseTextures } from './noise-textures.js';
 import { PostPass } from './post-pass.js';
 
 import { PropsPass } from './props-pass.js';
@@ -27,7 +29,6 @@ import { Targets } from './targets.js';
 import { TerrainPass } from './terrain-pass.js';
 import { W } from '../world/noise.js';
 import { WaterPass } from './water-pass.js';
-import { bindGroup } from '../core/gpu.js';
 import { buildMeshes } from '../scene/meshes.js';
 import { createShared } from './layouts.js';
 
@@ -83,11 +84,11 @@ const CUT = { distance: 30, turnCos: 0.9 },
 export class Renderer {
   // Passes, created by the constructor's helpers.
   caustics;
-  cloudMap;
   flock;
   ground;
   hiz;
   leaves;
+  noise;
   post;
   props;
   propsVis;
@@ -116,9 +117,10 @@ export class Renderer {
         this.uniforms.buffer,
         this.terrain.cacheView,
         this.skyLight.lutView,
-        this.skyLight.shView,
+        this.skyLight.sh,
         this.caustics.view,
         this.shared.frameSampler,
+        ...this.noise.resources.map((item, index) => at(NOISE_BINDING + index, item)),
       ],
       'frame',
     );
@@ -131,6 +133,7 @@ export class Renderer {
   }
 
   createScenePasses(device, quality) {
+    this.noise = new NoiseTextures(device);
     this.ground = new GroundMaterials(device);
     this.terrain = new TerrainPass(device, this.shared, this.ground);
     this.flock = new FlockPass(device, this.shared);
@@ -141,8 +144,7 @@ export class Renderer {
       meshes: buildMeshes(),
     });
     this.propsVis = new PropsVisibility(device, this.shared, this.props);
-    this.cloudMap = new CloudMapPass(device, this.shared);
-    this.shadows = new ShadowPass(device, this.shared, quality.shadowSize, this.cloudMap.view);
+    this.shadows = new ShadowPass(device, this.shared, quality.shadowSize);
   }
 
   createLightingPasses(device, format) {
@@ -158,8 +160,13 @@ export class Renderer {
   // them off its GPU thread and the page (and the loader) keeps animating.
   // The passes hold promises until this swaps in the compiled pipelines.
   async init() {
-    const parts = Object.values(this).filter((part) => part && typeof part === 'object');
-    await Promise.all([this.ground.ready, this.leaves.ready, ...parts.flatMap((part) => pendingFields(part))]);
+    const parts = [...Object.values(this), this.props.cards].filter((part) => part && typeof part === 'object');
+    await Promise.all([
+      this.noise.ready,
+      this.ground.ready,
+      this.leaves.ready,
+      ...parts.flatMap((part) => pendingFields(part)),
+    ]);
     return this;
   }
 
@@ -237,7 +244,6 @@ export class Renderer {
       camPos: pos,
       cascades: this.shadows.matrices,
       caustic: this.caustics.placement(pos, environment.lightDir),
-      cloudMap: this.cloudMap.origin(pos, environment.lightDir),
       cycleU: shot.u,
       env: environment,
       fade,
@@ -272,8 +278,7 @@ export class Renderer {
     if (this.isEnabled('bake')) this.encodeBake(encoder);
     this.skyLight.encode(encoder, environment);
     if (this.isEnabled('caustics')) this.caustics.encode(encoder);
-    this.cloudMap.encode(encoder, this.frameGroup);
-    this.props.bakeCards(encoder, this.frameGroup);
+    this.props.cards.encode(encoder, this.frameGroup);
     if (this.isEnabled('flock')) this.flock.encode(encoder, this.frameGroup, time);
     if (this.isEnabled('scatter')) this.props.scatter(encoder, this.frameGroup, this.frame);
     this.terrain.cull(encoder, this.frameGroup);

@@ -13,7 +13,7 @@ const SKY_LUT_WIDTH = 128,
   // Bindings 0-5 of group 0 are the frame's (see common.js); the bakes write to 6+.
   skyBakeWGSL = /* wgsl */ `${frameStruct}${commonLibrary}
 @group(0) @binding(6) var lutOut: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(7) var shOut: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(7) var<storage, read_write> shOut: array<vec4f, 9>;
 
 @compute @workgroup_size(8, 8, 1)
 fn lut(@builtin(global_invocation_id) gid: vec3u) {
@@ -50,7 +50,7 @@ fn irradiance(@builtin(local_invocation_index) li: u32) {
   let up = sh9(vec3f(0.0, 1.0, 0.0));
   var eUp = vec3f(0.0);
   for (var i = 0; i < 9; i++) { sum[i] *= band[i] * dw; eUp += sum[i] * up[i]; }
-  for (var i = 0; i < 9; i++) { textureStore(shOut, vec2i(i, 0), vec4f(sum[i] / max(eUp, vec3f(1e-8)), 1.0)); }
+  for (var i = 0; i < 9; i++) { shOut[i] = vec4f(sum[i] / max(eUp, vec3f(1e-8)), 1.0); }
 }
 `,
   // Caustic map texels per side.
